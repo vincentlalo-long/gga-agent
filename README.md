@@ -2,17 +2,25 @@
 
 Workspace for the Kaggle [Generalist Gaming Agent](https://www.kaggle.com/competitions/generalist-gaming-agent) competition.
 
-## Setup
+## Structure
 
-- Local Kaggle CLI is installed via `uv tool` (`kaggle`).
-- Competition data (`gga/`, `kaggle_evaluation/`, `assets/`, `kit/`) and model weights are excluded from Git via `.gitignore`.
+- `notebooks/basic-baseline/`: Basic end-to-end Gemma 4 31B baseline notebook (`gga-basic-baseline.ipynb` + `kernel-metadata.json`).
 
-## Useful Commands
+## Workflow
 
 ```bash
-# Download competition files (after accepting rules on Kaggle)
-kaggle competitions download -c generalist-gaming-agent -p data/
+# 1. Push notebook to Kaggle (runs offline on NvidiaRtxPro6000)
+kaggle kernels push -p notebooks/basic-baseline --accelerator NvidiaRtxPro6000
 
-# Local test (from dataset root with Playwright + Chromium)
-GGA_HEADLESS=1 python -m gga.game --game off_line --agent path/to/agent.py --minutes 1
+# 2. Check run status & logs
+kaggle kernels status nguyendanglong0708/gga-basic-baseline
+kaggle kernels logs nguyendanglong0708/gga-basic-baseline
+
+# 3. Submit finished version to competition
+kaggle competitions submit -c generalist-gaming-agent \
+  -k nguyendanglong0708/gga-basic-baseline -v 1 -f submission.parquet \
+  -m "Basic Gemma 4 31B baseline"
+
+# 4. Check submission status / Public LB score
+kaggle competitions submissions -c generalist-gaming-agent
 ```
