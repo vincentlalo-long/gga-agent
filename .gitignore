@@ -1,0 +1,53 @@
+# Python & environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.uv/
+.pytest_cache/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment & credentials
+.env
+.env.*
+*.pem
+*.key
+.kaggle/
+credentials.json
+kaggle.json
+
+# Kaggle competition data, harness downloads & outputs
+data/
+assets/
+kit/
+gga/
+kaggle_evaluation/
+outputs/
+submissions/
+logs/
+*.parquet
+*.zip
+*.tar.gz
+*.7z
+
+# Model weights & checkpoints (keep on Kaggle Models / Hugging Face)
+models/
+checkpoints/
+weights/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.onnx
+*.gguf
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
