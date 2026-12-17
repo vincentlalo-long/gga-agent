@@ -2,25 +2,26 @@
 
 Workspace for the Kaggle [Generalist Gaming Agent](https://www.kaggle.com/competitions/generalist-gaming-agent) competition.
 
-## Structure
+## Experiments & Submissions
 
-- `notebooks/basic-baseline/`: Basic end-to-end Gemma 4 31B baseline notebook (`gga-basic-baseline.ipynb` + `kernel-metadata.json`).
+| Version | Notebook | Model / Approach | Public LB |
+|---|---|---|---|
+| v1 | `notebooks/basic-baseline/` | Gemma 4 31B (`transformers`, `REPLY_SECONDS=0`, 3-step history) | `0.075` |
+| v2 | `notebooks/drex-v2/` | Drex Max 255-way Decision Model + Soft Control Prior + Visual Stuck-Escape + Smooth Key Hold | *Pending* |
 
 ## Workflow
 
 ```bash
-# 1. Push notebook to Kaggle (runs offline on NvidiaRtxPro6000)
-kaggle kernels push -p notebooks/basic-baseline --accelerator NvidiaRtxPro6000
+# Push Drex Max v2 to Kaggle (runs offline on NvidiaRtxPro6000)
+kaggle kernels push -p notebooks/drex-v2 --accelerator NvidiaRtxPro6000
 
-# 2. Check run status & logs
-kaggle kernels status nguyendanglong0708/gga-basic-baseline
-kaggle kernels logs nguyendanglong0708/gga-basic-baseline
+# Check status & logs
+kaggle kernels status nguyendanglong0708/gga-drex-max-v2
+kaggle kernels logs nguyendanglong0708/gga-drex-max-v2
 
-# 3. Submit finished version to competition
-kaggle competitions submit -c generalist-gaming-agent \
-  -k nguyendanglong0708/gga-basic-baseline -v 1 -f submission.parquet \
-  -m "Basic Gemma 4 31B baseline"
+# Submit once COMPLETE (single line — avoid trailing spaces after backslashes)
+kaggle competitions submit -c generalist-gaming-agent -k nguyendanglong0708/gga-drex-max-v2 -v 1 -f submission.parquet -m "Drex Max v2: control prior + stuck-escape"
 
-# 4. Check submission status / Public LB score
+# Check submission status / Public LB score
 kaggle competitions submissions -c generalist-gaming-agent
 ```
