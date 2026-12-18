@@ -7,7 +7,7 @@ Workspace for the Kaggle [Generalist Gaming Agent](https://www.kaggle.com/compet
 | Version | Notebook | Model / Approach | Public LB |
 |---|---|---|---|
 | v1 | `notebooks/basic-baseline/` | Gemma 4 31B (`transformers`, `REPLY_SECONDS=0`, 3-step history) | `0.075` |
-| v2 | `notebooks/drex-v2/` | Drex Max 255-way Decision Model + Soft Control Prior + Visual Stuck-Escape + Smooth Key Hold | *Pending* |
+| v2 | `notebooks/drex-v2/` | Drex Max 255-way Decision Model + Soft Control Prior + Visual Stuck-Escape + Smooth Key Hold | `0.083` |
 
 ## Workflow
 
