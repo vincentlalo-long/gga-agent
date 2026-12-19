@@ -4,12 +4,12 @@ Workspace for the Kaggle [Generalist Gaming Agent](https://www.kaggle.com/compet
 
 ## Experiments & Submissions
 
-| Version | Notebook | Model / Approach | Public LB |
-|---|---|---|---|
-| v1 | `notebooks/basic-baseline/` | Gemma 4 31B (`transformers`, `REPLY_SECONDS=0`, 3-step history) | `0.075` |
-| v2 | `notebooks/drex-v2/` | Drex Max 255-way Decision Model + Soft Control Prior + Visual Stuck-Escape + Smooth Key Hold | `0.083` |
-| v3 (SGLang) | `notebooks/v3-sglang-actor-coach/` | Qwen3.8-Flash-Next (185 GB, SGLang) — hit 13 min startup wall (`23/38` shards), not submitted | *Skipped (startup timeout)* |
-| v3 (Gemma 4) | `notebooks/v3-gemma4-actor-coach/` | Gemma 4 31B (~47s load) + Auto-Crop + 0–999 Ruler Overlay + Multi-Frame + Sequence Actor + Scheduled Mini-Coach + Stuck-Escape | *Queued* |
+| Version | Notebook | Model / Approach | Smoke Test (`asteroid_capitalist`, 30s) | Public LB |
+|---|---|---|---|---|
+| v1 | `notebooks/basic-baseline/` | Gemma 4 31B (`transformers`, `REPLY_SECONDS=0`, 3-step history) | 47s startup · 31 turns · median 0.82s · 0 refused | `0.075` |
+| v2 | `notebooks/drex-v2/` | Drex Max 255-way Decision Model + Soft Control Prior + Visual Stuck-Escape + Smooth Key Hold | 3m39s startup · 23 turns · median 1.02s · 0 refused | `0.083` |
+| v3 (SGLang) | `notebooks/v3-sglang-actor-coach/` | Qwen3.8-Flash-Next (185 GB, SGLang) — hit 13m startup wall (`23/38` shards), not submitted | `SGLang ready=False` | *Skipped* |
+| v3 (Gemma 4) | `notebooks/v3-gemma4-actor-coach/` | Gemma 4 31B + Auto-Crop + 0–999 Ruler + Multi-Frame + Sequence Actor + Scheduled Mini-Coach + Stuck-Escape | 62s startup · 14 turns · median 1.75s (max 4.60s) · `coach_calls=1` · `multi_img=True` · 0 refused | *Pending (ref `60119080`)* |
 
 ## Workflow
 
