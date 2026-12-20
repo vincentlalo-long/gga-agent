@@ -8,7 +8,7 @@ Workspace for the Kaggle [Generalist Gaming Agent](https://www.kaggle.com/compet
 |---|---|---|---|---|
 | v1 | `notebooks/basic-baseline/` | Gemma 4 31B (`transformers`, `REPLY_SECONDS=0`, 3-step history) | 47s startup · 31 turns · median 0.82s · 0 refused | `0.075` |
 | v2 | `notebooks/drex-v2/` | Drex Max 255-way Decision Model + Soft Control Prior + Visual Stuck-Escape + Smooth Key Hold | 3m39s startup · 23 turns · median 1.02s · 0 refused | `0.083` |
-| v4 (SGLang Qwen3.8) | `notebooks/v3-sglang-actor-coach/` (version 3) | Pure Generalist Qwen3.8-Flash-Next (125B MoE, 6B active + MTP drafter) + Auto-Crop + Multi-Frame Fast Actor + Async Thinking Coach | *Queued (waiting up to 28m in commit for live smoke test)* | *Pending* |
+| v4 (SGLang Qwen3.8) | `notebooks/v3-sglang-actor-coach/` (version 3) | Pure Generalist Qwen3.8-Flash-Next (125B MoE, 6B active + MTP drafter) + Auto-Crop + Multi-Frame Fast Actor + Async Thinking Coach | 691.2s startup · 35 turns · `actor_calls=35` · `coach_updates=2` · median 0.58s (max 1.75s) · 0 refused | *Pending (ref `60173457`)* |
 | v3 (Gemma 4) | `notebooks/v3-gemma4-actor-coach/` | Gemma 4 31B + Auto-Crop + 0–999 Ruler + Multi-Frame + Sequence Actor + Scheduled Mini-Coach + Stuck-Escape | 62s startup · 14 turns · median 1.75s (max 4.60s) · `coach_calls=1` · `multi_img=True` · 0 refused | **`0.113`** |
 
 ## Workflow
