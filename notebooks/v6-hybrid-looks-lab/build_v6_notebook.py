@@ -100,19 +100,38 @@ def _patch_agent(src: str) -> str:
         "    \"\"\"[v6 from dennis6886] If 3 consecutive finished actions on the same frozen menu failed, try an unseen key.\"\"\"\n"
         "    if not menu or frozen < 3 or not skey:\n"
         "        return None\n"
-        "    seen = []\n"
+        "    seen, tried = [], set()\n"
         "    for entry in reversed(list(history)[-10:]):\n"
         "        if entry['key'] != skey or entry['active'] >= FROZEN_EPS:\n"
         "            break\n"
+        "        tried.add(entry['cmd'])\n"
         "        if entry['change'] is not None:\n"
         "            seen.append(entry['cmd'])\n"
         "    if len(seen) < 3 or (proposed and seen.count(proposed) < 3):\n"
         "        return None\n"
         "    for trial in ('tap Enter', 'tap Space', 'tap ArrowDown; tap Enter'):\n"
-        "        if trial != proposed and trial not in seen:\n"
+        "        if trial != proposed and trial not in tried:\n"
         "            return trial\n"
         "    return None",
         "agent.menu_alternative",
+    )
+
+    # 2b. Fix ctl_trial to fail on FIRST error instead of masking earlier frame errors
+    src = _replace_once(
+        src,
+        "        if error:\n"
+        "            shadow = Controller(fn, src, t)\n"
+        "        elif text:\n"
+        "            shadow.last = text\n"
+        "        prev = view\n"
+        "    return error",
+        "        if error:\n"
+        "            return error\n"
+        "        if text:\n"
+        "            shadow.last = text\n"
+        "        prev = view\n"
+        "    return ''",
+        "agent.ctl_trial.first_error",
     )
 
     # 3. Reset new per-game state in _new_game
@@ -313,18 +332,21 @@ def _patch_agent(src: str) -> str:
         "            self.notes = '\\n'.join(notes)\n"
         "        if OURS_LOOKS:\n"
         "            if el < self.lab_looks_t:\n"
-        "                OURS_STATS['lab_looks_protected'] += 1\n"
+        "                if re.search(r'(?im)^[ \\t*#]*OBJECTS[ \\t*]*:', out):\n"
+        "                    OURS_STATS['lab_looks_protected'] += 1\n"
         "            else:\n"
         "                self._look_advice(out)\n"
         "        if allow_actions:\n"
         "            now_el = self.last_elapsed if self.last_elapsed != float('inf') else el\n"
         "            lab_prot = (self.ctl is not None and self.ctl.on and self.ctl_owner == 'lab'\n"
         "                        and (el < self.lab_installed_t or now_el - self.lab_installed_t < LAB_PROTECT_S))\n"
-        "            if lab_prot:\n"
-        "                if re.search(r'(?im)^[ \\t*#]*CODE[ \\t*]*:', out):\n"
+        "            _cm = re.search(r'(?im)^[ \\t*#]*CODE[ \\t*]*:', out)\n"
+        "            _is_keep = bool(_cm and 'def control' not in out[_cm.end():] and out[_cm.end():].strip().lower().startswith('keep'))\n"
+        "            if lab_prot and not _is_keep:\n"
+        "                if _cm:\n"
         "                    OURS_STATS['lab_ctl_protected'] += 1\n"
         "            else:\n"
-        "                self._ctl_advice(out, owner='coach')\n"
+        "                self._ctl_advice(out, owner='lab' if (lab_prot and _is_keep) else 'coach')\n"
         "            self._turn_advice(fields)",
         "agent.read_advice.guards",
     )
@@ -441,7 +463,179 @@ def _patch_lab(src: str) -> str:
         "lab.constants",
     )
 
-    # 2. Stop worker subprocess cleanly on _lab_new_game and reset v6 state
+    # 1b. Thread-safe LabWorker with lock + non-blocking stop_if_idle
+    src = _replace_once(
+        src,
+        "class LabWorker:\n"
+        "    \"\"\"The helper process with the recording; killed and restarted when a call takes too long.\"\"\"\n\n"
+        "    def __init__(self):\n"
+        "        self.p = None\n\n"
+        "    def _start(self):\n"
+        "        env = dict(os.environ, PYTHONPATH=os.pathsep.join([p for p in sys.path if p]))\n"
+        "        self.p = subprocess.Popen([sys.executable, '-u', LAB_WORKER_FILE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,\n"
+        "                                  stderr=subprocess.DEVNULL, env=env)\n\n"
+        "    def stop(self):\n"
+        "        if self.p is not None:\n"
+        "            with contextlib.suppress(Exception):\n"
+        "                self.p.kill()\n"
+        "                self.p.wait(2)\n"
+        "        self.p = None\n\n"
+        "    def _read(self, k, deadline):\n"
+        "        out = b''\n"
+        "        while len(out) < k:\n"
+        "            left = deadline - time.time()\n"
+        "            if left <= 0 or not select.select([self.p.stdout], [], [], left)[0]:\n"
+        "                raise TimeoutError('took too long')\n"
+        "            chunk = os.read(self.p.stdout.fileno(), k - len(out))\n"
+        "            if not chunk:\n"
+        "                raise EOFError('the tool process ended')\n"
+        "            out += chunk\n"
+        "        return out\n\n"
+        "    def call(self, op, arg, timeout=10.0):\n"
+        "        if self.p is None or self.p.poll() is not None:\n"
+        "            self._start()\n"
+        "            timeout += 8.0\n"
+        "        try:\n"
+        "            body = pickle.dumps((op, arg))\n"
+        "            self.p.stdin.write(struct.pack('>I', len(body)) + body)\n"
+        "            self.p.stdin.flush()\n"
+        "            end = time.time() + timeout\n"
+        "            return pickle.loads(self._read(struct.unpack('>I', self._read(4, end))[0], end))\n"
+        "        except Exception:\n"
+        "            OURS_STATS['lab_restarts'] += 1\n"
+        "            self.stop()\n"
+        "            raise",
+        "class LabWorker:\n"
+        "    \"\"\"The helper process with the recording; thread-safe, killed and restarted when a call takes too long.\"\"\"\n\n"
+        "    def __init__(self):\n"
+        "        self.p = None\n"
+        "        self._lock = threading.Lock()\n\n"
+        "    def _start(self):\n"
+        "        env = dict(os.environ, PYTHONPATH=os.pathsep.join([p for p in sys.path if p]))\n"
+        "        self.p = subprocess.Popen([sys.executable, '-u', LAB_WORKER_FILE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,\n"
+        "                                  stderr=subprocess.DEVNULL, env=env)\n\n"
+        "    def _stop_unlocked(self):\n"
+        "        if self.p is not None:\n"
+        "            with contextlib.suppress(Exception):\n"
+        "                self.p.kill()\n"
+        "                self.p.wait(2)\n"
+        "        self.p = None\n\n"
+        "    def stop(self):\n"
+        "        with self._lock:\n"
+        "            self._stop_unlocked()\n\n"
+        "    def stop_if_idle(self):\n"
+        "        \"\"\"[v6] Non-blocking stop for main thread: never races an in-flight worker.call() or blocks step().\"\"\"\n"
+        "        if not self._lock.acquire(blocking=False):\n"
+        "            return False\n"
+        "        try:\n"
+        "            self._stop_unlocked()\n"
+        "            return True\n"
+        "        finally:\n"
+        "            self._lock.release()\n\n"
+        "    def _read(self, k, deadline):\n"
+        "        out = b''\n"
+        "        while len(out) < k:\n"
+        "            left = deadline - time.time()\n"
+        "            if left <= 0 or not select.select([self.p.stdout], [], [], left)[0]:\n"
+        "                raise TimeoutError('took too long')\n"
+        "            chunk = os.read(self.p.stdout.fileno(), k - len(out))\n"
+        "            if not chunk:\n"
+        "                raise EOFError('the tool process ended')\n"
+        "            out += chunk\n"
+        "        return out\n\n"
+        "    def call(self, op, arg, timeout=10.0):\n"
+        "        with self._lock:\n"
+        "            if self.p is None or self.p.poll() is not None:\n"
+        "                self._start()\n"
+        "                timeout += 8.0\n"
+        "            try:\n"
+        "                body = pickle.dumps((op, arg))\n"
+        "                self.p.stdin.write(struct.pack('>I', len(body)) + body)\n"
+        "                self.p.stdin.flush()\n"
+        "                end = time.time() + timeout\n"
+        "                return pickle.loads(self._read(struct.unpack('>I', self._read(4, end))[0], end))\n"
+        "            except Exception:\n"
+        "                OURS_STATS['lab_restarts'] += 1\n"
+        "                self._stop_unlocked()\n"
+        "                raise",
+        "lab.worker.lock",
+    )
+
+    # 1c. Add epoch cancellation & clean trailing-user rollback in Lab
+    src = _replace_once(
+        src,
+        "    def __init__(self, url, model):\n"
+        "        self.b, self.worker = FlashNextBackend(url, model), LabWorker()\n"
+        "        self.pool = ThreadPoolExecutor(max_workers=1)\n\n"
+        "    def start(self, convo, frames, images, text, views=(), items=None):\n"
+        "        return self.pool.submit(self._round, convo, frames, images, text, views, items or {})",
+        "    def __init__(self, url, model):\n"
+        "        self.b, self.worker = FlashNextBackend(url, model), LabWorker()\n"
+        "        self.pool = ThreadPoolExecutor(max_workers=1)\n"
+        "        self.epoch = 0\n"
+        "        self._stop_after_round = False\n\n"
+        "    def cancel_for_new_game(self):\n"
+        "        self.epoch += 1\n"
+        "        if not self.worker.stop_if_idle():\n"
+        "            self._stop_after_round = True\n\n"
+        "    def start(self, convo, frames, images, text, views=(), items=None):\n"
+        "        return self.pool.submit(self._round, convo, frames, images, text, views, items or {}, self.epoch)",
+        "lab.epoch.init",
+    )
+    src = _replace_once(
+        src,
+        "    def _round(self, convo, frames, images, text, views, items):\n"
+        "        t0, tested, named = time.time(), None, {}\n"
+        "        reload = lambda: (self._load(frames, views, items), named and self.worker.call('name', named, 12.0))\n"
+        "        OURS_STATS['lab_rounds'] += 1\n"
+        "        try:\n"
+        "            self._load(frames, views, items)\n"
+        "            convo['messages'].append({'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': self.b._data_url(im)}} for im in images]\n"
+        "                                      + [{'type': 'text', 'text': text}]})\n"
+        "            for k in range(LAB_STEPS):\n"
+        "                out = self._turn(convo, k == LAB_STEPS - 1)",
+        "    def _round(self, convo, frames, images, text, views, items, my_epoch):\n"
+        "        t0, tested, named = time.time(), None, {}\n"
+        "        def _cancelled():\n"
+        "            return self.epoch != my_epoch\n"
+        "        def reload():\n"
+        "            if _cancelled():\n"
+        "                return\n"
+        "            self._load(frames, views, items)\n"
+        "            if named and not _cancelled():\n"
+        "                self.worker.call('name', named, 12.0)\n"
+        "        OURS_STATS['lab_rounds'] += 1\n"
+        "        try:\n"
+        "            if _cancelled():\n"
+        "                return None\n"
+        "            self._load(frames, views, items)\n"
+        "            if _cancelled():\n"
+        "                return None\n"
+        "            convo['messages'].append({'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': self.b._data_url(im)}} for im in images]\n"
+        "                                      + [{'type': 'text', 'text': text}]})\n"
+        "            for k in range(LAB_STEPS):\n"
+        "                if _cancelled():\n"
+        "                    return None\n"
+        "                out = self._turn(convo, k == LAB_STEPS - 1)\n"
+        "                if _cancelled():\n"
+        "                    return None",
+        "lab.round.cancel",
+    )
+    src = _replace_once(
+        src,
+        "        finally:\n"
+        "            OURS_STATS['lab_seconds'] += time.time() - t0",
+        "        finally:\n"
+        "            if convo['messages'] and convo['messages'][-1].get('role') == 'user':\n"
+        "                convo['messages'].pop()\n"
+        "            if self._stop_after_round or self.epoch != my_epoch:\n"
+        "                self._stop_after_round = False\n"
+        "                self.worker.stop()\n"
+        "            OURS_STATS['lab_seconds'] += time.time() - t0",
+        "lab.round.finally",
+    )
+
+    # 2. Cancel/stop worker cleanly on _lab_new_game and reset v6 state
     src = _replace_once(
         src,
         "def _lab_new_game(self):\n"
@@ -458,14 +652,14 @@ def _patch_lab(src: str) -> str:
         "    self.lab_read, self.lab_rise = None, 0.0 # last score reading (t, value) and when a reading last went up",
         "def _lab_new_game(self):\n"
         "    _lab_new_game0(self)\n"
-        "    LAB.worker.stop()                        # [v6] clean subprocess reset across 32 consecutive games\n"
+        "    LAB.cancel_for_new_game()                # [v6] thread-safe cancellation & non-blocking worker stop\n"
         "    self.lab_rec = deque(maxlen=LAB_REC)     # (t, small uint8 view, running command) of the current scene\n"
         "    self.lab_views = deque(maxlen=LAB_VIEWS) # (t, larger picture) for the named objects\n"
         "    self.lab_snap = None                     # the picture the lab's boxes refer to\n"
         "    self.lab_fut = None                      # (future, game epoch, start time, controller source at the start)\n"
         "    self.lab_t = -1e9\n"
         "    self.lab_next_ok = 0.0                   # [v6] adaptive cooldown gate\n"
-        "    self.lab_empty_streak = 0                # [v6] consecutive empty/refused Lab rounds\n"
+        "    self.lab_empty_streak = 0                # [v6] consecutive empty/refused/errored Lab rounds\n"
         "    self.lab_convo = {'messages': [], 'tokens': 0}\n"
         "    self.lab_last_info = {}\n"
         "    self.lab_hold = None                     # a tested controller that waits for the coach's new one to get its chance\n"
@@ -500,7 +694,7 @@ def _patch_lab(src: str) -> str:
         "lab.due.cooldown",
     )
 
-    # 5. Stamp ownership, Looks timestamp, and adaptive cooldown in _lab_install
+    # 5. Stamp ownership, Looks timestamp (only if non-empty), and adaptive cooldown in _lab_install
     src = _replace_once(
         src,
         "def _lab_install(self, src, el):\n"
@@ -531,7 +725,8 @@ def _patch_lab(src: str) -> str:
         "    for n, box in named.items() if snap is not None else ():       # the lab's own boxes: learn them from the picture it saw\n"
         "        try:\n"
         "            res = self.looks.learn(n, snap[:3] + ({},), box)        # ({}: it has checked the tracking, so its box wins)\n"
-        "            learned_any = True\n"
+        "            if res != 'empty':\n"
+        "                learned_any = True\n"
         "            self.ctl_events.append(f'lab object {el:.1f}s {n} at {box}: {res}')\n"
         "        except Exception as e:\n"
         "            print('lab look error:', repr(e)[:160])\n"
@@ -558,18 +753,52 @@ def _patch_lab(src: str) -> str:
         "lab.install",
     )
 
-    # 6. Apply adaptive backoff on empty/stale Lab rounds + reset streak on scene/crop reset
+    # 6. Guard fut.result() exceptions + apply adaptive backoff on error/empty/stale/expired hold + reset streak on crop reset
     src = _replace_once(
         src,
+        "    if self.lab_fut is not None and self.lab_fut[0].done():\n"
+        "        fut, epoch, t_req, src0 = self.lab_fut\n"
+        "        self.lab_fut, self.lab_t = None, el\n"
+        "        src = fut.result()\n"
         "        if not src:\n"
         "            OURS_STATS['lab_empty'] += 1\n"
         "        elif epoch != self.game_epoch or el - t_req > LAB_STALE_S or self.turn_hold:\n"
+        "            OURS_STATS['lab_stale'] += 1\n"
+        "        else:\n"
+        "            self.lab_hold = ((*src, self.lab_snap), src0, el)\n"
+        "    if self.lab_hold is not None:\n"
+        "        src, src0, t_done = self.lab_hold\n"
+        "        c = self.ctl\n"
+        "        if self.turn_hold or el - t_done > 30.0:\n"
+        "            self.lab_hold = None\n"
         "            OURS_STATS['lab_stale'] += 1",
-        "        if not src:\n"
-        "            OURS_STATS['lab_empty'] += 1\n"
+        "    if self.lab_fut is not None and self.lab_fut[0].done():\n"
+        "        fut, epoch, t_req, src0 = self.lab_fut\n"
+        "        self.lab_fut, self.lab_t = None, el\n"
+        "        try:\n"
+        "            src = fut.result()\n"
+        "        except Exception as e:\n"
+        "            OURS_STATS['lab_errors'] += 1\n"
         "            self.lab_empty_streak += 1\n"
         "            self.lab_next_ok = el + (LAB_EMPTY_GAP_LONG_S if self.lab_empty_streak >= 2 else LAB_EMPTY_GAP_S)\n"
-        "        elif epoch != self.game_epoch or el - t_req > LAB_STALE_S or self.turn_hold:\n"
+        "            self.lab_convo = {'messages': [], 'tokens': 0}\n"
+        "            print('lab round error:', repr(e)[:200])\n"
+        "            src = None\n"
+        "        else:\n"
+        "            if not src:\n"
+        "                OURS_STATS['lab_empty'] += 1\n"
+        "                self.lab_empty_streak += 1\n"
+        "                self.lab_next_ok = el + (LAB_EMPTY_GAP_LONG_S if self.lab_empty_streak >= 2 else LAB_EMPTY_GAP_S)\n"
+        "            elif epoch != self.game_epoch or el - t_req > LAB_STALE_S or self.turn_hold:\n"
+        "                OURS_STATS['lab_stale'] += 1\n"
+        "                self.lab_next_ok = el + LAB_EMPTY_GAP_S\n"
+        "            else:\n"
+        "                self.lab_hold = ((*src, self.lab_snap), src0, el)\n"
+        "    if self.lab_hold is not None:\n"
+        "        src, src0, t_done = self.lab_hold\n"
+        "        c = self.ctl\n"
+        "        if self.turn_hold or el - t_done > 30.0:\n"
+        "            self.lab_hold = None\n"
         "            OURS_STATS['lab_stale'] += 1\n"
         "            self.lab_next_ok = el + LAB_EMPTY_GAP_S",
         "lab.tick.backoff",
@@ -624,20 +853,26 @@ def _patch_serve(src: str) -> str:
         "    # Live GPU sanity check on an unknown game brief (since asteroid_capitalist routes to pixel solver)\n"
         "    _live_ok = MANAGER.ready()\n"
         "    print(f'[v6 commit smoke] MANAGER.ready()={_live_ok}')\n"
-        "    if _live_ok:\n"
-        "        import io as _io\n"
-        "        from PIL import Image as _Img\n"
-        "        from gga.protocol import Observation as _Obs, tools as _gga_tools\n"
-        "        _probe = QwenAgent()\n"
-        "        _buf = _io.BytesIO()\n"
-        "        _Img.new('RGB', (640, 360), (20, 30, 40)).save(_buf, format='JPEG')\n"
-        "        _obs = _Obs(image=_buf.getvalue(), elapsed_s=0.2,\n"
-        "                    info={'description': 'Dodge falling blocks using arrows', 'controls': 'ArrowLeft ArrowRight',\n"
-        "                          'width': 640, 'height': 360, 'fps': 20, 'grid_frames': 4, 'remaining_s': 599.8})\n"
-        "        _t0 = time.time()\n"
-        "        _act = _probe.step(_obs, _gga_tools(640, 360))\n"
-        "        print(f'[v6 commit smoke] live QwenAgent step={_act.tool} ({time.time() - _t0:.2f}s) last={_probe.last_action}')\n"
-        "        _probe.reset_game()",
+        "    if not _live_ok:\n"
+        "        show_log_tail()\n"
+        "        raise RuntimeError('FULL_COMMIT smoke test failed: SGLang server did not become ready')\n"
+        "    import io as _io\n"
+        "    from PIL import Image as _Img\n"
+        "    from gga.protocol import Observation as _Obs, tools as _gga_tools\n"
+        "    _probe = QwenAgent()\n"
+        "    _buf = _io.BytesIO()\n"
+        "    _Img.new('RGB', (640, 360), (20, 30, 40)).save(_buf, format='JPEG')\n"
+        "    _obs = _Obs(image=_buf.getvalue(), elapsed_s=0.2,\n"
+        "                info={'description': 'Dodge falling blocks using arrows', 'controls': 'ArrowLeft ArrowRight',\n"
+        "                      'width': 640, 'height': 360, 'fps': 20, 'grid_frames': 4, 'remaining_s': 599.8})\n"
+        "    _t0 = time.time()\n"
+        "    _act = _probe.step(_obs, _gga_tools(640, 360))\n"
+        "    print(f'[v6 commit smoke] live QwenAgent step={_act.tool} ({time.time() - _t0:.2f}s) last={_probe.last_action}')\n"
+        "    if BACKGROUND_COACH.current is not None:\n"
+        "        _tc = time.time()\n"
+        "        _coach_out = BACKGROUND_COACH.current.result(timeout=60)\n"
+        "        print(f'[v6 commit smoke] live Coach reply ({time.time() - _tc:.2f}s, {len(_coach_out or \"\")} chars): {( _coach_out or \"\" ).splitlines()[:2]}')\n"
+        "    _probe.reset_game()",
         "serve.commit_smoke",
     )
 
@@ -696,7 +931,7 @@ def _run_v6_unit_tests():
     exp_x, exp_y = 210 * 1000 / 320, 110 * 1000 / 180
     assert abs(seen.x - exp_x) < 40 and abs(seen.y - exp_y) < 40, f'Looks off target: {seen} vs ({exp_x:.0f},{exp_y:.0f})'
 
-    # 4. LabWorker subprocess replay + timeout recovery (Review Focus #5)
+    # 4. LabWorker subprocess analyze + replay + REAL TimeoutError kill/restart recovery (Review Focus #5)
     v0 = ctl_view(f0).astype(_np.uint8)
     v1 = ctl_view(f1).astype(_np.uint8)
     frames = [(0.2 * i, v0 if i % 2 == 0 else v1, 'hold d') for i in range(12)]
@@ -704,14 +939,22 @@ def _run_v6_unit_tests():
     try:
         loaded = w.call('load', {'frames': frames, 'views': [], 'items': {}}, timeout=10.0)
         assert loaded == 12, f'lab load failed: {loaded}'
+        pid1 = w.p.pid
+        an_out = w.call('analyze', 'print(n)', timeout=10.0)
+        assert '12' in str(an_out), f'lab analyze failed: {an_out!r}'
         ok, msg, src_ok = w.call('replay', 'def control(s):\n    return "hold d"\n', timeout=10.0)
         assert ok and 'def control' in src_ok, f'valid lab replay failed: {(ok, msg)}'
-        # Trigger timeout recovery with an uninterruptible tight wait / sleep-like busy loop exceeding trace/time
-        ok_bad, msg_bad, _ = w.call('replay', 'def control(s):\n    x = 0\n    while True:\n        x += 1\n', timeout=5.0)
-        assert not ok_bad, f'infinite loop should be rejected: {msg_bad}'
-        # Worker must still serve cleanly afterwards
+        # Trigger a REAL TimeoutError inside C-level numpy op, verifying kill + clean respawn on new PID
+        timed_out = False
+        try:
+            w.call('analyze', 'np.linalg.svd(np.ones((1500, 1500)))', timeout=0.05)
+        except TimeoutError:
+            timed_out = True
+        assert timed_out and w.p is None, 'LabWorker failed to enforce TimeoutError and kill worker'
+        loaded2 = w.call('load', {'frames': frames, 'views': [], 'items': {}}, timeout=10.0)
+        assert loaded2 == 12 and w.p is not None and w.p.pid != pid1, 'LabWorker failed to respawn cleanly on new PID'
         ok2, _, _ = w.call('replay', 'def control(s):\n    return "tap Space"\n', timeout=10.0)
-        assert ok2, 'worker failed to recover after bad replay'
+        assert ok2, 'worker failed to replay after timeout recovery'
     finally:
         w.stop()
 
@@ -739,11 +982,18 @@ def _run_v6_unit_tests():
     assert OURS_STATS['lab_ctl_protected'] == prot_before + 1
     assert OURS_STATS['lab_looks_protected'] == looks_prot_before + 1
 
-    # After protection window expires, a broken Coach replacement MUST preserve active controller (OURS_SAFE_CTL_SWAP)
+    # Friendly CODE: keep during protection window is allowed and refreshes renewed without incrementing blocked counter
+    a.last_elapsed = 35.0
+    a._read_advice('SCREEN: Active arena\nCODE: keep', 33.0, allow_actions=True)
+    assert a.ctl is prev_ctl and a.ctl_owner == 'lab' and a.ctl.renewed == 35.0
+    assert OURS_STATS['lab_ctl_protected'] == prot_before + 1
+
+    # After protection window expires, clear ctl_samples so ONLY OURS_SAFE_CTL_SWAP live trial protects active ctl
     a.last_elapsed = 50.0
+    a.ctl_samples.clear()
     swap_blk_before = OURS_STATS['ctl_swap_blocked']
     a._ctl_advice('CODE:\n```python\n' + bad_code + '\n```', owner='coach')
-    assert a.ctl is prev_ctl and a.ctl.on, 'Broken replacement killed active controller!'
+    assert a.ctl is prev_ctl and a.ctl.on, 'OURS_SAFE_CTL_SWAP failed to protect active controller!'
     assert OURS_STATS['ctl_swap_blocked'] == swap_blk_before + 1
 
     # SCORE:? adaptive cooldown prevents back-to-back Lab rounds at el=36s (< lab_next_ok=45s)

@@ -184,7 +184,47 @@ def _run_extra_review_focus_tests(ns: dict) -> None:
     assert act2.tool is not None and ag.solver is ag.fallback, "Hidden game did not route to StartStepAgent(V6Agent)"
     assert ag.fallback.steps == 1 and ag.fallback.gemma.steps >= 0, "StartStepAgent did not execute cleanly"
 
+    # Review Focus #2: Exception in Lab fut.result() triggers backoff AND resets poisoned lab_convo
+    class _FailFut:
+        def done(self):
+            return True
+        def result(self):
+            raise RuntimeError("simulated SGLang 500 timeout")
+
+    a.lab_convo = {"messages": [{"role": "user", "content": "dangling"}], "tokens": 500}
+    a.lab_fut = (_FailFut(), a.game_epoch, 91.0, None)
+    errs_before = ns["OURS_STATS"]["lab_errors"]
+    _lab_tick(a, 95.0)
+    assert ns["OURS_STATS"]["lab_errors"] == errs_before + 1
+    assert a.lab_empty_streak == 1 and a.lab_next_ok == 95.0 + LAB_EMPTY_GAP_S
+    assert a.lab_convo["messages"] == [], "lab_convo was not reset after fut.result() exception"
+
+    # Review Focus #5b: menu_alternative does not double-send pending 'tap Enter'
+    menu_alt = ns["menu_alternative"]
+    hist = [
+        {"t": 1.0, "cmd": "click 500 500", "change": 0.0, "active": 0.0, "key": "mk"},
+        {"t": 2.0, "cmd": "click 500 500", "change": 0.0, "active": 0.0, "key": "mk"},
+        {"t": 3.0, "cmd": "click 500 500", "change": 0.0, "active": 0.0, "key": "mk"},
+        {"t": 4.0, "cmd": "tap Enter", "change": None, "active": 0.0, "key": "mk"},
+    ]
+    assert menu_alt("mk", "click 500 500", hist, 4, True) == "tap Space", "menu_alternative double-sent pending tap Enter"
+
     # Red-Green verification: confirm toggling v6 flags actually disables guards (proves tests aren't vacuous)
+    ns["OURS_SAFE_CTL_SWAP"] = False
+    c = QwenAgent()
+    c.last_elapsed = 10.0
+    c.ctl_vnow = np.zeros((64, 64, 3), dtype=np.int16)
+    c.ctl_samples.clear()
+    c._ctl_advice('CODE:\n```python\ndef control(s):\n    return "hold d"\n```', owner="coach")
+    orig_c = c.ctl
+    assert orig_c is not None and orig_c.on
+    c._ctl_advice('CODE:\n```python\ndef control(s):\n    return 1 / 0\n```', owner="coach")
+    assert c.ctl is not orig_c, "OURS_SAFE_CTL_SWAP=False should have allowed untested bad replacement with empty ctl_samples"
+    ns["OURS_SAFE_CTL_SWAP"] = True
+    c.ctl = orig_c
+    c._ctl_advice('CODE:\n```python\ndef control(s):\n    return 1 / 0\n```', owner="coach")
+    assert c.ctl is orig_c, "OURS_SAFE_CTL_SWAP=True failed to protect active controller"
+
     ns["OURS_DIGIT_KEYS"] = False
     assert ns["parse_program"]("tap 4 2") != [{"op": "tap", "key": "Digit4", "n": 2}], "OURS_DIGIT_KEYS flag ineffective"
     ns["OURS_DIGIT_KEYS"] = True
