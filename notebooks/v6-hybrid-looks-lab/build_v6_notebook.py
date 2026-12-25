@@ -1,0 +1,898 @@
+#!/usr/bin/env python3
+"""Deterministic builder for notebooks/v6-hybrid-looks-lab/gga-v6-hybrid-looks-lab.ipynb.
+
+Assembles the v6 Hybrid B20+ submission notebook from pinned Apache-2.0 upstream references
+in data/ref/ with strict anchor assertions, surgical v6 concurrency/safety patches, and an
+embedded offline unit-test suite.
+"""
+from __future__ import annotations
+
+import ast
+import copy
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+B20_PATH = ROOT / "data/ref/goodpjw2008/gga-many-versions-no-clear-gain-lb-0-414.ipynb"
+OUT_PATH = Path(__file__).resolve().parent / "gga-v6-hybrid-looks-lab.ipynb"
+
+
+def _src(cell: dict) -> str:
+    return "".join(cell["source"])
+
+
+def _set_src(cell: dict, text: str) -> dict:
+    c = copy.deepcopy(cell)
+    c["source"] = text.splitlines(keepends=True)
+    if c["cell_type"] == "code":
+        c["outputs"] = []
+        c["execution_count"] = None
+    return c
+
+
+def _md(text: str) -> dict:
+    return {
+        "cell_type": "markdown",
+        "metadata": {},
+        "source": text.splitlines(keepends=True),
+    }
+
+
+def _code(text: str) -> dict:
+    return {
+        "cell_type": "code",
+        "execution_count": None,
+        "metadata": {},
+        "outputs": [],
+        "source": text.splitlines(keepends=True),
+    }
+
+
+def _replace_once(src: str, old: str, new: str, label: str) -> str:
+    count = src.count(old)
+    assert count == 1, f"Patch anchor {label!r} matched {count} times (expected 1)"
+    return src.replace(old, new, 1)
+
+
+def _patch_config(src: str) -> str:
+    src = _replace_once(
+        src,
+        "FULL_COMMIT = False   # True: start the model server in the commit run too (a full smoke test)",
+        "FULL_COMMIT = True    # True: start the model server in commit run to verify MAXREQ=4 + Lab on RTX Pro 6000\n"
+        "USE_SOLVERS = True    # True: Hybrid (4 sample solvers + Generalist AI); False: Pure Generalist",
+        "config.FULL_COMMIT",
+    )
+    return src
+
+
+def _patch_agent(src: str) -> str:
+    # 1. Add v6 feature flags & stats counters
+    src = _replace_once(
+        src,
+        "OURS_STALL_FRAME = True\n"
+        "OURS_STATS = {'reflect': 0, 'ctl_resume': 0, 'ctl_scene_stop': 0, 'fields_rescued': 0}",
+        "OURS_STALL_FRAME = True\n"
+        "OURS_SAFE_CTL_SWAP = True   # [v6] trial replacement controller on live view before dropping active one\n"
+        "OURS_TURN_RACE = True       # [v6] suppress stale Coach re-click after Actor toggle click (kalidenaiarys)\n"
+        "OURS_MENU_RECOVERY = True   # [v6] scoped menu-exit note wipe + frozen A-B-A-B loop + 3-fail menu alt (dennis6886)\n"
+        "LAB_PROTECT_S = 12.0        # [v6] protect Lab-installed controller from stale/blind Coach overwrites\n"
+        "OURS_STATS = {\n"
+        "    'reflect': 0, 'ctl_resume': 0, 'ctl_scene_stop': 0, 'fields_rescued': 0,\n"
+        "    'turn_race_blocked': 0, 'ctl_swap_blocked': 0,\n"
+        "    'lab_ctl_protected': 0, 'lab_looks_protected': 0,\n"
+        "    'menu_alt_used': 0, 'menu_notes_wiped': 0,\n"
+        "}",
+        "agent.flags",
+    )
+
+    # 2. Add menu_alternative helper right after coach_reads_menu
+    src = _replace_once(
+        src,
+        "def coach_reads_menu(notes):\n"
+        "    \"\"\"The coach's latest SCREEN line names a screen that waits for a start / continue input.\"\"\"\n"
+        "    screen = next((l for l in (notes or '').splitlines() if l.upper().startswith('SCREEN')), '')\n"
+        "    return bool(MENU_SCREEN_RE.search(screen))",
+        "def coach_reads_menu(notes):\n"
+        "    \"\"\"The coach's latest SCREEN line names a screen that waits for a start / continue input.\"\"\"\n"
+        "    screen = next((l for l in (notes or '').splitlines() if l.upper().startswith('SCREEN')), '')\n"
+        "    return bool(MENU_SCREEN_RE.search(screen))\n\n\n"
+        "def menu_alternative(skey, proposed, history, frozen, menu):\n"
+        "    \"\"\"[v6 from dennis6886] If 3 consecutive finished actions on the same frozen menu failed, try an unseen key.\"\"\"\n"
+        "    if not menu or frozen < 3 or not skey:\n"
+        "        return None\n"
+        "    seen = []\n"
+        "    for entry in reversed(list(history)[-10:]):\n"
+        "        if entry['key'] != skey or entry['active'] >= FROZEN_EPS:\n"
+        "            break\n"
+        "        if entry['change'] is not None:\n"
+        "            seen.append(entry['cmd'])\n"
+        "    if len(seen) < 3 or (proposed and seen.count(proposed) < 3):\n"
+        "        return None\n"
+        "    for trial in ('tap Enter', 'tap Space', 'tap ArrowDown; tap Enter'):\n"
+        "        if trial != proposed and trial not in seen:\n"
+        "            return trial\n"
+        "    return None",
+        "agent.menu_alternative",
+    )
+
+    # 3. Reset new per-game state in _new_game
+    src = _replace_once(
+        src,
+        "        self.plan_t = None\n"
+        "        self.pending_plan = None",
+        "        self.plan_t = None\n"
+        "        self.plan_view = self.plan_box = self.plan_size = None   # [v6] snapshot for Turn-Race guard\n"
+        "        self.pending_plan = None",
+        "agent.new_game.plan_view",
+    )
+    src = _replace_once(
+        src,
+        "        self.scene_pre_small = None         # [ours] game area just before the change that stopped the controller",
+        "        self.scene_pre_small = None         # [ours] game area just before the change that stopped the controller\n"
+        "        self.ctl_owner = 'coach'            # [v6] 'coach' | 'lab' ownership of self.ctl\n"
+        "        self.lab_installed_t = -1e9         # [v6] game time of last Lab controller install\n"
+        "        self.lab_looks_t = -1e9             # [v6] game time of last Lab Looks box update",
+        "agent.new_game.lab_ownership",
+    )
+
+    # 4. Scoped stale-menu note wipe on BIG_CHANGE
+    src = _replace_once(
+        src,
+        "        if delta > BIG_CHANGE:\n"
+        "            self.coach_reply_can_act = False\n"
+        "            if self.frames and self.steps > 2:",
+        "        if delta > BIG_CHANGE:\n"
+        "            self.coach_reply_can_act = False\n"
+        "            if OURS_MENU_RECOVERY and self.notes and coach_reads_menu(self.notes):\n"
+        "                self.notes = ''\n"
+        "                OURS_STATS['menu_notes_wiped'] += 1\n"
+        "            if self.frames and self.steps > 2:",
+        "agent.step.menu_wipe",
+    )
+
+    # 5. Capture plan_view/plan_box/plan_size when dispatching Coach request
+    src = _replace_once(
+        src,
+        "        if need_plan and self.pending_plan is None and BACKGROUND_COACH.available():\n"
+        "            self.coach_reply_can_act = True\n"
+        "            self.pending_plan = (BACKGROUND_COACH.start(self._plan_request(info, el, refused)), self.game_epoch)\n"
+        "            self.plan_t = el",
+        "        if need_plan and self.pending_plan is None and BACKGROUND_COACH.available():\n"
+        "            self.coach_reply_can_act = True\n"
+        "            self.pending_plan = (BACKGROUND_COACH.start(self._plan_request(info, el, refused)), self.game_epoch)\n"
+        "            self.plan_t = el\n"
+        "            self.plan_view, self.plan_box, self.plan_size = small.copy(), self.box, (W, H)",
+        "agent.step.plan_snapshot",
+    )
+
+    # 6. Frozen menu 3-failure alternative + safer _last_good guard
+    src = _replace_once(
+        src,
+        "        ops = parse_program(text)\n"
+        "        if self.mode == 'act' and not ops and self.frozen < 3:\n"
+        "            good = self._last_good()\n"
+        "            if good:\n"
+        "                ops, self.mode = good, 'repeat'   # no dead turn: keep playing what last moved the screen",
+        "        ops = parse_program(text)\n"
+        "        if OURS_MENU_RECOVERY and self.frozen >= 3 and self.mode in ('act', 'unstick'):\n"
+        "            alt = menu_alternative(skey, fmt_program(ops), self.log, self.frozen, coach_reads_menu(self.notes))\n"
+        "            if alt:\n"
+        "                ops, self.mode = parse_program(alt), 'unstick'\n"
+        "                OURS_STATS['menu_alt_used'] += 1\n"
+        "        if self.mode == 'act' and not ops and self.frozen < 3:\n"
+        "            good = self._last_good()\n"
+        "            if OURS_MENU_RECOVERY and good and (refused or fmt_program(good) in self.noop.get(skey, ())):\n"
+        "                good = None\n"
+        "            if good:\n"
+        "                ops, self.mode = good, 'repeat'   # no dead turn: keep playing what last moved the screen",
+        "agent.step.menu_alt_and_last_good",
+    )
+
+    # 7. Record 'source': self.mode in _send (mandatory for Turn-Race!)
+    src = _replace_once(
+        src,
+        "        entry = {'t': el, 'cmd': cmd, 'change': None, 'active': 0.0, 'key': skey if ops else None,\n"
+        "                 'ops': ops if self.mode in ('act', 'repeat') and ops else None,\n"
+        "                 'commit': min(comp.committed_ms / 1000.0, COMMIT_MAX_S) if action.tool == 'sequence' else 0.0}",
+        "        entry = {'t': el, 'cmd': cmd, 'change': None, 'active': 0.0, 'key': skey if ops else None,\n"
+        "                 'source': self.mode,\n"
+        "                 'ops': ops if self.mode in ('act', 'repeat') and ops else None,\n"
+        "                 'commit': min(comp.committed_ms / 1000.0, COMMIT_MAX_S) if action.tool == 'sequence' else 0.0}",
+        "agent.send.source_tag",
+    )
+
+    # 8. Confirmed frozen A-B-A-B alternating loop detection in _looping
+    src = _replace_once(
+        src,
+        "    def _looping(self):\n"
+        "        if len(self.log) < 4:\n"
+        "            return False\n"
+        "        last = list(self.log)[-4:]\n"
+        "        same = len({e['cmd'] for e in last}) == 1\n"
+        "        changes = [e['change'] for e in last if e['change'] is not None]\n"
+        "        return same and bool(changes) and max(changes) < 0.02",
+        "    def _looping(self):\n"
+        "        if len(self.log) < 4:\n"
+        "            return False\n"
+        "        last = list(self.log)[-4:]\n"
+        "        same = len({e['cmd'] for e in last}) == 1\n"
+        "        changes = [e['change'] for e in last if e['change'] is not None]\n"
+        "        if same and bool(changes) and max(changes) < 0.02:\n"
+        "            return True\n"
+        "        if not OURS_MENU_RECOVERY:\n"
+        "            return False\n"
+        "        a, b, c, d = last\n"
+        "        return (self.frozen >= 3 and bool(a['key']) and len({r['key'] for r in last}) == 1\n"
+        "                and a['cmd'] == c['cmd'] and b['cmd'] == d['cmd'] and a['cmd'] != b['cmd']\n"
+        "                and len(changes) >= 3 and max(changes) < FROZEN_EPS\n"
+        "                and max(r['active'] for r in last) < FROZEN_EPS)",
+        "agent.looping.abab",
+    )
+
+    # 9. Add _turn_already_played and wire it into _turn_advice (kalidenaiarys Turn-Race guard)
+    src = _replace_once(
+        src,
+        "    def _turn_advice(self, fields):\n"
+        "        \"\"\"MODE: turns -> the coach's ACT is the only input until its next reply (turn-based games).\"\"\"\n"
+        "        mode = re.sub(r'[^a-z]', ' ', fields.get('MODE', '').lower()).split()\n"
+        "        ops = parse_program('ACT: ' + fields['ACT']) if fields.get('ACT') else []\n"
+        "        busy = self.ctl is not None and self.ctl.on\n"
+        "        self.turn_live_prev, self.turn_live = self.turn_live, 0.0\n"
+        "        # gwu-1: the coach took 2048 for a turn game (15 moves in 4 min, 620 points against 3268 live);\n"
+        "        # the actor's harm in turn games came from blind clicks and drags, so turns needs a mouse move\n"
+        "        mouse = any(o.get('op') in ('click', 'clicks', 'drag') or (o.get('op') == 'hold' and o.get('buttons'))\n"
+        "                    for o in ops)\n"
+        "        if mode and mode[0].startswith('turn') and ops and mouse and not busy:\n"
+        "            self.turn_hold, self.turn_ops, self.turn_until = True, ops, None\n"
+        "            self.turn_t = self.last_elapsed\n"
+        "        else:\n"
+        "            self.turn_hold, self.turn_ops, self.turn_until = False, None, None",
+        "    def _turn_already_played(self, ops):\n"
+        "        \"\"\"[v6 from kalidenaiarys] A delayed Coach click can undo a toggle selection made by Actor.\"\"\"\n"
+        "        if not OURS_TURN_RACE or len(ops) != 1 or ops[0].get('op') != 'click' or self.plan_t is None:\n"
+        "            return False\n"
+        "        ref = self.plan_view\n"
+        "        if ref is None or self.prev_small is None or self.plan_box != self.box or self.plan_size is None:\n"
+        "            return False\n"
+        "        x, y = ops[0]['xy']\n"
+        "        for e in reversed(self.log):\n"
+        "            if e['t'] < self.plan_t:\n"
+        "                break\n"
+        "            if not e.get('ops'):\n"
+        "                continue\n"
+        "            if e.get('source') != 'act' or e.get('change') is None or len(e['ops']) != 1:\n"
+        "                return False\n"
+        "            last = e['ops'][0]\n"
+        "            if last['op'] != 'click' or last.get('b') != ops[0].get('b'):\n"
+        "                return False\n"
+        "            u, v = last['xy']\n"
+        "            if (x - u) ** 2 + (y - v) ** 2 > 14 ** 2:\n"
+        "                return False\n"
+        "            W, H = self.plan_size\n"
+        "            l, t, r, b = self.box or (0, 0, W, H)\n"
+        "            cx = int((l + (r - l) * x / 1000) * 96 / W)\n"
+        "            cy = int((t + (b - t) * y / 1000) * 54 / H)\n"
+        "            diff = np.abs(self.prev_small - ref)\n"
+        "            patch = diff[max(0, cy - 2):cy + 3, max(0, cx - 2):cx + 3]\n"
+        "            return bool(patch.size and (patch > 0.12).sum() >= 4\n"
+        "                        and patch.mean() > 0.06 + 3 * diff.mean())\n"
+        "        return False\n\n"
+        "    def _turn_advice(self, fields):\n"
+        "        \"\"\"MODE: turns -> the coach's ACT is the only input until its next reply (turn-based games).\"\"\"\n"
+        "        mode = re.sub(r'[^a-z]', ' ', fields.get('MODE', '').lower()).split()\n"
+        "        ops = parse_program('ACT: ' + fields['ACT']) if fields.get('ACT') else []\n"
+        "        busy = self.ctl is not None and self.ctl.on\n"
+        "        self.turn_live_prev, self.turn_live = self.turn_live, 0.0\n"
+        "        # gwu-1: the coach took 2048 for a turn game (15 moves in 4 min, 620 points against 3268 live);\n"
+        "        # the actor's harm in turn games came from blind clicks and drags, so turns needs a mouse move\n"
+        "        mouse = any(o.get('op') in ('click', 'clicks', 'drag') or (o.get('op') == 'hold' and o.get('buttons'))\n"
+        "                    for o in ops)\n"
+        "        if mode and mode[0].startswith('turn') and ops and mouse and not busy:\n"
+        "            self.turn_hold, self.turn_ops, self.turn_until = True, ops, None\n"
+        "            self.turn_t = self.last_elapsed\n"
+        "            if self._turn_already_played(ops):\n"
+        "                self.turn_ops = None\n"
+        "                self.turn_until = self.last_elapsed\n"
+        "                OURS_STATS['turn_race_blocked'] += 1\n"
+        "        else:\n"
+        "            self.turn_hold, self.turn_ops, self.turn_until = False, None, None",
+        "agent.turn_advice",
+    )
+
+    # 10. Protect Lab Looks boxes, Lab controller, and stale menu notes inside _read_advice
+    src = _replace_once(
+        src,
+        "        if notes:\n"
+        "            self.notes = '\\n'.join(notes)\n"
+        "        if OURS_LOOKS:\n"
+        "            self._look_advice(out)\n"
+        "        if allow_actions:\n"
+        "            self._ctl_advice(out)\n"
+        "            self._turn_advice(fields)",
+        "        if notes and (not OURS_MENU_RECOVERY or allow_actions or not coach_reads_menu('SCREEN: ' + fields.get('SCREEN', ''))):\n"
+        "            self.notes = '\\n'.join(notes)\n"
+        "        if OURS_LOOKS:\n"
+        "            if el < self.lab_looks_t:\n"
+        "                OURS_STATS['lab_looks_protected'] += 1\n"
+        "            else:\n"
+        "                self._look_advice(out)\n"
+        "        if allow_actions:\n"
+        "            now_el = self.last_elapsed if self.last_elapsed != float('inf') else el\n"
+        "            lab_prot = (self.ctl is not None and self.ctl.on and self.ctl_owner == 'lab'\n"
+        "                        and (el < self.lab_installed_t or now_el - self.lab_installed_t < LAB_PROTECT_S))\n"
+        "            if lab_prot:\n"
+        "                if re.search(r'(?im)^[ \\t*#]*CODE[ \\t*]*:', out):\n"
+        "                    OURS_STATS['lab_ctl_protected'] += 1\n"
+        "            else:\n"
+        "                self._ctl_advice(out, owner='coach')\n"
+        "            self._turn_advice(fields)",
+        "agent.read_advice.guards",
+    )
+
+    # 11. Safe replacement trial + ownership stamping in _ctl_advice
+    src = _replace_once(
+        src,
+        "    def _ctl_advice(self, out):\n"
+        "        \"\"\"The coach's CODE field: none / keep / a new controller.\"\"\"\n"
+        "        m = re.search(r'(?im)^[ \\t*#]*CODE[ \\t*]*:', out)\n"
+        "        if not m:\n"
+        "            return\n"
+        "        rest = out[m.end():]\n"
+        "        head = rest.strip().lower()\n"
+        "        el = self.last_elapsed\n"
+        "        if 'def control' not in rest:\n"
+        "            if head.startswith('keep') and self.ctl is not None:\n"
+        "                if not self.ctl.on:\n"
+        "                    self.ctl_events.append(f'resume {el:.1f}s')\n"
+        "                    self.ctl.still = 0\n"
+        "                self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0\n"
+        "            elif head.startswith(('none', 'no', 'stop', 'n/a', '-')) and self.ctl is not None:\n"
+        "                self._ctl_stop('the coach said none', el)\n"
+        "                self.ctl = None\n"
+        "            return\n"
+        "        code = ctl_source(rest)\n"
+        "        fn, err = ctl_compile(code)\n"
+        "        if fn is not None and (self.ctl is None or self.ctl.src != code):\n"
+        "            t_err = ctl_trial(fn, code, list(self.ctl_samples), self.ctl_track)\n"
+        "            if t_err:\n"
+        "                fn, err = None, t_err\n"
+        "        if fn is None:\n"
+        "            self.ctl_note = f'your last controller was rejected: {err}'\n"
+        "            self.ctl_events.append(f'reject {el:.1f}s: {err}\\n{code[:1500]}')\n"
+        "            return\n"
+        "        if self.ctl is not None and self.ctl.src == code:\n"
+        "            if not self.ctl.on:\n"
+        "                self.ctl_events.append(f'resume {el:.1f}s (same code)')\n"
+        "                self.ctl.still = 0\n"
+        "            self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0\n"
+        "            return\n"
+        "        self.ctl = Controller(fn, code, el)\n"
+        "        self.ctl_note = ''\n"
+        "        self.ctl_cur = self.ctl_prev = None\n"
+        "        self.ctl_events.append(f'start {el:.1f}s:\\n{code}')",
+        "    def _ctl_advice(self, out, *, owner='coach'):\n"
+        "        \"\"\"The coach/lab CODE field: none / keep / a new controller (with live trial before replacing).\"\"\"\n"
+        "        m = re.search(r'(?im)^[ \\t*#]*CODE[ \\t*]*:', out)\n"
+        "        if not m:\n"
+        "            return\n"
+        "        rest = out[m.end():]\n"
+        "        head = rest.strip().lower()\n"
+        "        el = self.last_elapsed\n"
+        "        if 'def control' not in rest:\n"
+        "            if head.startswith('keep') and self.ctl is not None:\n"
+        "                if not self.ctl.on:\n"
+        "                    self.ctl_events.append(f'resume {el:.1f}s')\n"
+        "                    self.ctl.still = 0\n"
+        "                self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0\n"
+        "            elif head.startswith(('none', 'no', 'stop', 'n/a', '-')) and self.ctl is not None:\n"
+        "                self._ctl_stop('the coach said none', el)\n"
+        "                self.ctl = None\n"
+        "                self.ctl_owner = 'coach'\n"
+        "            return\n"
+        "        code = ctl_source(rest)\n"
+        "        fn, err = ctl_compile(code)\n"
+        "        replacing_active = self.ctl is not None and self.ctl.on and self.ctl.src != code\n"
+        "        if fn is not None and (self.ctl is None or self.ctl.src != code):\n"
+        "            t_err = ctl_trial(fn, code, list(self.ctl_samples), self.ctl_track)\n"
+        "            if t_err:\n"
+        "                fn, err = None, t_err\n"
+        "            elif OURS_SAFE_CTL_SWAP and replacing_active and self.ctl_vnow is not None:\n"
+        "                trial = Controller(fn, code, el)\n"
+        "                t_text, t_err = trial.call(self.ctl_vnow, None, el, self.ctl_track)\n"
+        "                if not t_err and t_text and not t_text.upper().startswith('DONE') and not parse_program(t_text):\n"
+        "                    t_err = 'unreadable command ' + repr(t_text[:60])\n"
+        "                if t_err:\n"
+        "                    fn, err = None, t_err\n"
+        "                else:\n"
+        "                    fn, err = ctl_compile(code)\n"
+        "        if fn is None:\n"
+        "            if replacing_active:\n"
+        "                OURS_STATS['ctl_swap_blocked'] += 1\n"
+        "            self.ctl_note = f'your last controller was rejected: {err}'\n"
+        "            self.ctl_events.append(f'reject {el:.1f}s: {err}\\n{code[:1500]}')\n"
+        "            return\n"
+        "        if self.ctl is not None and self.ctl.src == code:\n"
+        "            if not self.ctl.on:\n"
+        "                self.ctl_events.append(f'resume {el:.1f}s (same code)')\n"
+        "                self.ctl.still = 0\n"
+        "            self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0\n"
+        "            self.ctl_owner = owner\n"
+        "            return\n"
+        "        self.ctl = Controller(fn, code, el)\n"
+        "        self.ctl_owner = owner\n"
+        "        self.ctl_note = ''\n"
+        "        self.ctl_cur = self.ctl_prev = None\n"
+        "        self.ctl_events.append(f'start {el:.1f}s ({owner}):\\n{code}')",
+        "agent.ctl_advice",
+    )
+
+    return src
+
+
+def _patch_lab(src: str) -> str:
+    # 1. Add adaptive cooldown constants
+    src = _replace_once(
+        src,
+        "LAB_GAP_S = 5.0            # game seconds between two rounds",
+        "LAB_GAP_S = 5.0            # baseline minimum gap\n"
+        "LAB_INSTALL_GAP_S = 15.0   # [v6] cooldown after installing a Lab controller\n"
+        "LAB_EMPTY_GAP_S = 20.0     # [v6] cooldown after an empty/stale/refused Lab round (prevents SCORE:? thrashing)\n"
+        "LAB_EMPTY_GAP_LONG_S = 30.0  # [v6] stepped backoff after >=2 consecutive empty/refused rounds",
+        "lab.constants",
+    )
+
+    # 2. Stop worker subprocess cleanly on _lab_new_game and reset v6 state
+    src = _replace_once(
+        src,
+        "def _lab_new_game(self):\n"
+        "    _lab_new_game0(self)\n"
+        "    self.lab_rec = deque(maxlen=LAB_REC)     # (t, small uint8 view, running command) of the current scene\n"
+        "    self.lab_views = deque(maxlen=LAB_VIEWS) # (t, larger picture) for the named objects\n"
+        "    self.lab_snap = None                     # the picture the lab's boxes refer to\n"
+        "    self.lab_fut = None                      # (future, game epoch, start time, controller source at the start)\n"
+        "    self.lab_t = -1e9\n"
+        "    self.lab_convo = {'messages': [], 'tokens': 0}\n"
+        "    self.lab_last_info = {}\n"
+        "    self.lab_hold = None                     # a tested controller that waits for the coach's new one to get its chance\n"
+        "    self.lab_led = []                        # [source, who, t0, t1, score at the start, best score]\n"
+        "    self.lab_read, self.lab_rise = None, 0.0 # last score reading (t, value) and when a reading last went up",
+        "def _lab_new_game(self):\n"
+        "    _lab_new_game0(self)\n"
+        "    LAB.worker.stop()                        # [v6] clean subprocess reset across 32 consecutive games\n"
+        "    self.lab_rec = deque(maxlen=LAB_REC)     # (t, small uint8 view, running command) of the current scene\n"
+        "    self.lab_views = deque(maxlen=LAB_VIEWS) # (t, larger picture) for the named objects\n"
+        "    self.lab_snap = None                     # the picture the lab's boxes refer to\n"
+        "    self.lab_fut = None                      # (future, game epoch, start time, controller source at the start)\n"
+        "    self.lab_t = -1e9\n"
+        "    self.lab_next_ok = 0.0                   # [v6] adaptive cooldown gate\n"
+        "    self.lab_empty_streak = 0                # [v6] consecutive empty/refused Lab rounds\n"
+        "    self.lab_convo = {'messages': [], 'tokens': 0}\n"
+        "    self.lab_last_info = {}\n"
+        "    self.lab_hold = None                     # a tested controller that waits for the coach's new one to get its chance\n"
+        "    self.lab_led = []                        # [source, who, t0, t1, score at the start, best score]\n"
+        "    self.lab_read, self.lab_rise = None, 0.0 # last score reading (t, value) and when a reading last went up",
+        "lab.new_game",
+    )
+
+    # 3. Reset empty streak when score rises
+    src = _replace_once(
+        src,
+        "        if self.lab_read is not None and val > self.lab_read[1]:\n"
+        "            self.lab_rise = el",
+        "        if self.lab_read is not None and val > self.lab_read[1]:\n"
+        "            self.lab_rise = el\n"
+        "            self.lab_empty_streak = 0",
+        "lab.ledger.reset_streak",
+    )
+
+    # 4. Enforce adaptive cooldown in _lab_due
+    src = _replace_once(
+        src,
+        "def _lab_due(self, el):\n"
+        "    if self.turn_hold or not self.notes or len(self.lab_rec) < LAB_MIN_FRAMES or el - self.lab_t < LAB_GAP_S or coach_reads_menu(self.notes) \\\n"
+        "            or el - self.lab_rise < LAB_STALL_S:\n"
+        "        return False",
+        "def _lab_due(self, el):\n"
+        "    if (self.turn_hold or not self.notes or len(self.lab_rec) < LAB_MIN_FRAMES\n"
+        "            or el - self.lab_t < LAB_GAP_S or el < self.lab_next_ok\n"
+        "            or coach_reads_menu(self.notes) or el - self.lab_rise < LAB_STALL_S):\n"
+        "        return False",
+        "lab.due.cooldown",
+    )
+
+    # 5. Stamp ownership, Looks timestamp, and adaptive cooldown in _lab_install
+    src = _replace_once(
+        src,
+        "def _lab_install(self, src, el):\n"
+        "    before = self.ctl\n"
+        "    src, named, snap = src\n"
+        "    for n, box in named.items() if snap is not None else ():       # the lab's own boxes: learn them from the picture it saw\n"
+        "        try:\n"
+        "            res = self.looks.learn(n, snap[:3] + ({},), box)        # ({}: it has checked the tracking, so its box wins)\n"
+        "            self.ctl_events.append(f'lab object {el:.1f}s {n} at {box}: {res}')\n"
+        "        except Exception as e:\n"
+        "            print('lab look error:', repr(e)[:160])\n"
+        "    self._ctl_advice('CODE:\\n```python\\n' + src + '\\n```')     # the same compile + dry-run checks as the coach's code\n"
+        "    if self.ctl is not None and self.ctl is not before:\n"
+        "        OURS_STATS['lab_installed'] += 1\n"
+        "        self.ctl_events.append(f'lab installed {el:.1f}s')\n"
+        "        _lab_ledger(self, el)                                   # closes the old entry\n"
+        "        _lab_ledger(self, el, 'lab')\n"
+        "        if self.lab_led and self.lab_led[-1][0] == src:\n"
+        "            self.lab_led[-1][1] = 'lab'\n"
+        "    elif self.ctl is not None and self.ctl.src == before.src == ctl_source(src):\n"
+        "        OURS_STATS['lab_kept'] += 1                             # the controller that already plays\n"
+        "    else:\n"
+        "        OURS_STATS['lab_refused'] += 1",
+        "def _lab_install(self, src, el):\n"
+        "    before = self.ctl\n"
+        "    src, named, snap = src\n"
+        "    learned_any = False\n"
+        "    for n, box in named.items() if snap is not None else ():       # the lab's own boxes: learn them from the picture it saw\n"
+        "        try:\n"
+        "            res = self.looks.learn(n, snap[:3] + ({},), box)        # ({}: it has checked the tracking, so its box wins)\n"
+        "            learned_any = True\n"
+        "            self.ctl_events.append(f'lab object {el:.1f}s {n} at {box}: {res}')\n"
+        "        except Exception as e:\n"
+        "            print('lab look error:', repr(e)[:160])\n"
+        "    if learned_any:\n"
+        "        self.lab_looks_t = el\n"
+        "    self._ctl_advice('CODE:\\n```python\\n' + src + '\\n```', owner='lab')\n"
+        "    if self.ctl is not None and self.ctl is not before:\n"
+        "        OURS_STATS['lab_installed'] += 1\n"
+        "        self.lab_installed_t = el\n"
+        "        self.lab_empty_streak = 0\n"
+        "        self.lab_next_ok = el + LAB_INSTALL_GAP_S\n"
+        "        self.ctl_events.append(f'lab installed {el:.1f}s')\n"
+        "        _lab_ledger(self, el)                                   # closes the old entry\n"
+        "        _lab_ledger(self, el, 'lab')\n"
+        "        if self.lab_led and self.lab_led[-1][0] == src:\n"
+        "            self.lab_led[-1][1] = 'lab'\n"
+        "    elif self.ctl is not None and before is not None and self.ctl.src == before.src == ctl_source(src):\n"
+        "        OURS_STATS['lab_kept'] += 1                             # the controller that already plays\n"
+        "        self.lab_next_ok = el + LAB_INSTALL_GAP_S\n"
+        "    else:\n"
+        "        OURS_STATS['lab_refused'] += 1\n"
+        "        self.lab_empty_streak += 1\n"
+        "        self.lab_next_ok = el + (LAB_EMPTY_GAP_LONG_S if self.lab_empty_streak >= 2 else LAB_EMPTY_GAP_S)",
+        "lab.install",
+    )
+
+    # 6. Apply adaptive backoff on empty/stale Lab rounds + reset streak on scene/crop reset
+    src = _replace_once(
+        src,
+        "        if not src:\n"
+        "            OURS_STATS['lab_empty'] += 1\n"
+        "        elif epoch != self.game_epoch or el - t_req > LAB_STALE_S or self.turn_hold:\n"
+        "            OURS_STATS['lab_stale'] += 1",
+        "        if not src:\n"
+        "            OURS_STATS['lab_empty'] += 1\n"
+        "            self.lab_empty_streak += 1\n"
+        "            self.lab_next_ok = el + (LAB_EMPTY_GAP_LONG_S if self.lab_empty_streak >= 2 else LAB_EMPTY_GAP_S)\n"
+        "        elif epoch != self.game_epoch or el - t_req > LAB_STALE_S or self.turn_hold:\n"
+        "            OURS_STATS['lab_stale'] += 1\n"
+        "            self.lab_next_ok = el + LAB_EMPTY_GAP_S",
+        "lab.tick.backoff",
+    )
+    src = _replace_once(
+        src,
+        "                if self.lab_rec and (self.lab_rec[-1][1].shape != v.shape or el - self.lab_rec[-1][0] > 3.0):\n"
+        "                    self.lab_rec.clear()     # the crop changed or frames are missing: start a new recording\n"
+        "                    self.lab_views.clear()",
+        "                if self.lab_rec and (self.lab_rec[-1][1].shape != v.shape or el - self.lab_rec[-1][0] > 3.0):\n"
+        "                    self.lab_rec.clear()     # the crop changed or frames are missing: start a new recording\n"
+        "                    self.lab_views.clear()\n"
+        "                    self.lab_empty_streak = 0",
+        "lab.step.reset_streak",
+    )
+
+    return src
+
+
+def _patch_dispatch(src: str) -> str:
+    return _replace_once(
+        src,
+        "from solvers.dispatch import Agent as Dispatch\n\n"
+        "StartStepAgent = Agent\n\n\n"
+        "class Agent(Dispatch):\n"
+        "    \"\"\"Sample games -> scripted solver; every other game -> start step + MODEL_AGENT.\"\"\"\n"
+        "    def __init__(self):\n"
+        "        super().__init__(fallback=StartStepAgent())",
+        "from solvers.dispatch import Agent as Dispatch\n\n"
+        "StartStepAgent = Agent\n\n"
+        "if USE_SOLVERS:\n"
+        "    class Agent(Dispatch):\n"
+        "        \"\"\"Sample games -> scripted solver; every other game -> start step + MODEL_AGENT.\"\"\"\n"
+        "        def __init__(self):\n"
+        "            super().__init__(fallback=StartStepAgent())\n"
+        "else:\n"
+        "    Agent = StartStepAgent",
+        "dispatch.USE_SOLVERS",
+    )
+
+
+def _patch_serve(src: str) -> str:
+    return _replace_once(
+        src,
+        "if RERUN or FULL_COMMIT:\n"
+        "    MANAGER.wait_until(SERVE_AT_S)\n"
+        "print(f'serving at {time.time() - NOTEBOOK_START_TIME:.0f}s, model={MANAGER.state}')",
+        "if RERUN or FULL_COMMIT:\n"
+        "    MANAGER.wait_until(SERVE_AT_S)\n"
+        "print(f'serving at {time.time() - NOTEBOOK_START_TIME:.0f}s, model={MANAGER.state}')\n"
+        "if FULL_COMMIT and not RERUN:\n"
+        "    # Live GPU sanity check on an unknown game brief (since asteroid_capitalist routes to pixel solver)\n"
+        "    _live_ok = MANAGER.ready()\n"
+        "    print(f'[v6 commit smoke] MANAGER.ready()={_live_ok}')\n"
+        "    if _live_ok:\n"
+        "        import io as _io\n"
+        "        from PIL import Image as _Img\n"
+        "        from gga.protocol import Observation as _Obs, tools as _gga_tools\n"
+        "        _probe = QwenAgent()\n"
+        "        _buf = _io.BytesIO()\n"
+        "        _Img.new('RGB', (640, 360), (20, 30, 40)).save(_buf, format='JPEG')\n"
+        "        _obs = _Obs(image=_buf.getvalue(), elapsed_s=0.2,\n"
+        "                    info={'description': 'Dodge falling blocks using arrows', 'controls': 'ArrowLeft ArrowRight',\n"
+        "                          'width': 640, 'height': 360, 'fps': 20, 'grid_frames': 4, 'remaining_s': 599.8})\n"
+        "        _t0 = time.time()\n"
+        "        _act = _probe.step(_obs, _gga_tools(640, 360))\n"
+        "        print(f'[v6 commit smoke] live QwenAgent step={_act.tool} ({time.time() - _t0:.2f}s) last={_probe.last_action}')\n"
+        "        _probe.reset_game()",
+        "serve.commit_smoke",
+    )
+
+
+OFFLINE_TEST_CELL = r'''# ---- v6 Offline Unit Tests (runs automatically when not RERUN) ----------------------------------------
+def _run_v6_unit_tests():
+    import io as _io
+    import numpy as _np
+    from PIL import Image as _Img
+    from gga.protocol import Observation as _Obs, tools as _gga_tools
+
+    # 1. Digit-key parser (OURS_DIGIT_KEYS)
+    ops_42 = parse_program('tap 4 2')
+    assert ops_42 == [{'op': 'tap', 'key': 'Digit4', 'n': 2}], f'bad tap 4 2: {ops_42}'
+    ops_1 = parse_program('tap 1')
+    assert ops_1 == [{'op': 'tap', 'key': 'Digit1', 'n': 1}], f'bad tap 1: {ops_1}'
+    ops_w = parse_program('hold w 500')
+    assert ops_w and ops_w[0]['op'] == 'hold' and ops_w[0]['keys'] == ['w'], f'bad hold w: {ops_w}'
+
+    # 2. Fields & REFLECT rescue (OURS_FIELDS / OURS_REFLECT)
+    a = QwenAgent()
+    a.last_elapsed = 10.0
+    a._read_advice(
+        '**screen**: Level 1 active\n**score**: 120\n**reflect**: hit laser; dodge earlier\n**plan**: move left',
+        10.0, allow_actions=False,
+    )
+    assert 'Level 1 active' in a.notes, f'bold SCREEN not rescued: {a.notes}'
+    assert any('hit laser' in r for _, r in a.reflections), f'REFLECT not stored: {a.reflections}'
+
+    # 3. Looks appearance tracker (OURS_LOOKS)
+    def _make_scene(px, py):
+        arr = _np.full((180, 320, 3), (25, 35, 50), dtype=_np.uint8)
+        arr[::12, :, :] = (32, 42, 58)
+        arr[py - 10:py + 10, px - 10:px + 10] = (240, 200, 30)
+        arr[py - 4:py + 4, px - 4:px + 4] = (255, 50, 50)
+        return _Img.fromarray(arr)
+
+    lk = Looks()
+    tr = CtlTracker()
+    tr.looks = lk
+    f0 = _make_scene(80, 90)
+    lk.update(look_view(f0), 1.0)
+    snap0 = lk.snapshot()
+    parsed_boxes = look_names(
+        f'player {int((80 - 10) * 1000 / 320)} {int((90 - 10) * 1000 / 180)} '
+        f'{int((80 + 10) * 1000 / 320)} {int((90 + 10) * 1000 / 180)}'
+    )
+    assert 'player' in parsed_boxes, f'look_names failed: {parsed_boxes}'
+    res = lk.learn('player', snap0, parsed_boxes['player'])
+    assert res in ('new', 'same', 'moved'), f'unexpected Looks.learn result: {res}'
+    f1 = _make_scene(210, 110)
+    lk.update(look_view(f1), 1.4)
+    st = CtlState(ctl_view(f1), ctl_view(f0), {}, 1.4, 1, '', tracker=tr)
+    seen = st.see('player')
+    assert seen is not None, 'CtlState.see("player") failed to track moved sprite'
+    exp_x, exp_y = 210 * 1000 / 320, 110 * 1000 / 180
+    assert abs(seen.x - exp_x) < 40 and abs(seen.y - exp_y) < 40, f'Looks off target: {seen} vs ({exp_x:.0f},{exp_y:.0f})'
+
+    # 4. LabWorker subprocess replay + timeout recovery (Review Focus #5)
+    v0 = ctl_view(f0).astype(_np.uint8)
+    v1 = ctl_view(f1).astype(_np.uint8)
+    frames = [(0.2 * i, v0 if i % 2 == 0 else v1, 'hold d') for i in range(12)]
+    w = LabWorker()
+    try:
+        loaded = w.call('load', {'frames': frames, 'views': [], 'items': {}}, timeout=10.0)
+        assert loaded == 12, f'lab load failed: {loaded}'
+        ok, msg, src_ok = w.call('replay', 'def control(s):\n    return "hold d"\n', timeout=10.0)
+        assert ok and 'def control' in src_ok, f'valid lab replay failed: {(ok, msg)}'
+        # Trigger timeout recovery with an uninterruptible tight wait / sleep-like busy loop exceeding trace/time
+        ok_bad, msg_bad, _ = w.call('replay', 'def control(s):\n    x = 0\n    while True:\n        x += 1\n', timeout=5.0)
+        assert not ok_bad, f'infinite loop should be rejected: {msg_bad}'
+        # Worker must still serve cleanly afterwards
+        ok2, _, _ = w.call('replay', 'def control(s):\n    return "tap Space"\n', timeout=10.0)
+        assert ok2, 'worker failed to recover after bad replay'
+    finally:
+        w.stop()
+
+    # 5. Safe controller swap + Lab ownership protection + SCORE:? adaptive cooldown (Review Focus #1, #2, #3)
+    a = QwenAgent()
+    a.last_elapsed = 30.0
+    a.ctl_vnow = ctl_view(f0)
+    a.ctl_samples.append((29.8, a.ctl_vnow))
+    a.ctl_samples.append((30.0, ctl_view(f1)))
+    a.notes = 'SCREEN: Active arena\nPLAN: dodge'
+    a.journal.append((29.0, {'MODE': 'live'}))
+    good_code = 'def control(s):\n    return "hold d"\n'
+    bad_code = 'def control(s):\n    return 1 / 0\n'
+    _lab_install(a, (good_code, {'player': parsed_boxes['player']}, snap0), 30.0)
+    assert a.ctl is not None and a.ctl.on and a.ctl_owner == 'lab', 'Lab failed to install valid controller'
+    assert a.lab_installed_t == 30.0 and a.lab_looks_t == 30.0 and a.lab_next_ok == 45.0
+
+    # Stale Coach reply (t_req=25.0 < lab_installed_t=30.0) MUST NOT overwrite Lab controller or Looks box
+    prev_ctl = a.ctl
+    prot_before = OURS_STATS['lab_ctl_protected']
+    looks_prot_before = OURS_STATS['lab_looks_protected']
+    a.last_elapsed = 32.0
+    a._read_advice('SCREEN: Active arena\nOBJECTS: player 10 10 50 50\nCODE: none', 25.0, allow_actions=True)
+    assert a.ctl is prev_ctl and a.ctl.on, 'Stale Coach CODE: none killed Lab controller!'
+    assert OURS_STATS['lab_ctl_protected'] == prot_before + 1
+    assert OURS_STATS['lab_looks_protected'] == looks_prot_before + 1
+
+    # After protection window expires, a broken Coach replacement MUST preserve active controller (OURS_SAFE_CTL_SWAP)
+    a.last_elapsed = 50.0
+    swap_blk_before = OURS_STATS['ctl_swap_blocked']
+    a._ctl_advice('CODE:\n```python\n' + bad_code + '\n```', owner='coach')
+    assert a.ctl is prev_ctl and a.ctl.on, 'Broken replacement killed active controller!'
+    assert OURS_STATS['ctl_swap_blocked'] == swap_blk_before + 1
+
+    # SCORE:? adaptive cooldown prevents back-to-back Lab rounds at el=36s (< lab_next_ok=45s)
+    for i in range(LAB_MIN_FRAMES):
+        a.lab_rec.append((20.0 + 0.2 * i, v0, 'hold d'))
+    a.lab_t = 30.0
+    a.lab_rise = 0.0
+    assert not _lab_due(a, 36.0), 'Lab fired during post-install cooldown!'
+    assert _lab_due(a, 46.0), 'Lab failed to arm after cooldown elapsed!'
+
+    # 6. Turn-Race guard + source wiring (Review Focus #4)
+    a = QwenAgent()
+    def _tr(command='click 500 500', changed=True, received=True, box=None, live=False, actor='click 500 500', after=True):
+        a.last_elapsed, a.plan_t = 5.0, 1.0
+        a.plan_size = (960, 540)
+        a.plan_box = a.box = box
+        a.plan_view = _np.zeros((54, 96), dtype=_np.float32)
+        a.prev_small = a.plan_view.copy()
+        if changed:
+            mid = 48 if box is None else 30
+            a.prev_small[25:30, mid - 2:mid + 3] = 0.65
+        else:
+            a.prev_small[:3, :8] = 0.65
+        a.log.clear()
+        a.log.append(dict(t=2.0 if after else 0.5, source='act', ops=parse_program(actor),
+                          change=0.003 if received else None))
+        a._read_advice('MODE: ' + ('live' if live else 'turns') + '\nACT: ' + command, 1.0)
+        return a.turn_ops
+    assert _tr() is None and a.turn_hold and a.turn_until == 5.0, 'Turn-Race failed to block duplicate toggle click'
+    assert _tr(box=(100, 0, 500, 540)) is None
+    assert _tr('click 510 500') is None
+    assert _tr('click 610 500') and _tr(changed=False) and _tr(received=False)
+    assert _tr('dblclick 500 500') and _tr('rclick 500 500') and _tr(after=False)
+    assert _tr(actor='tap Enter') and _tr('click 500 500; click 600 500')
+    assert _tr(live=True) is None and not a.turn_hold
+
+    # Verify _send actually tags 'source'
+    a.mode = 'act'
+    a.table = ToolTable(_gga_tools(640, 360))
+    a._send(parse_program('click 500 500'), 640, 360, 2.0, 'k1')
+    assert a.next_entry.get('source') == 'act', f'missing source tag in _send: {a.next_entry}'
+
+    # Verify clean reset_game (Review Focus #3)
+    a.reset_game()
+    assert a.plan_view is None and a.plan_box is None and a.plan_size is None
+    assert a.lab_installed_t < 0 and a.lab_looks_t < 0 and a.lab_next_ok == 0.0 and a.lab_empty_streak == 0
+    assert a.ctl_owner == 'coach' and LAB.worker.p is None
+
+    # 7. Conservative Menu & Frozen A-B-A-B loop detection
+    a = QwenAgent()
+    a.frozen = 4
+    for i, cmd in enumerate(('tap ArrowLeft', 'tap ArrowRight', 'tap ArrowLeft', 'tap ArrowRight')):
+        a.log.append({'t': float(i), 'cmd': cmd, 'change': 0.0, 'active': 0.0, 'key': 'same_screen', 'ops': None})
+    assert a._looping(), 'Frozen A-B-A-B loop not detected'
+    a.log[-1]['active'] = 0.05
+    assert not a._looping(), 'Moving screen falsely flagged as frozen A-B-A-B loop'
+
+    a.log.clear()
+    for i in range(3):
+        a.log.append({'t': float(i), 'cmd': 'click 500 500', 'change': 0.0, 'active': 0.0, 'key': 'menu_k', 'ops': None})
+    alt = menu_alternative('menu_k', 'click 500 500', a.log, 4, True)
+    assert alt == 'tap Enter', f'unexpected menu_alternative: {alt}'
+
+    # 8. Dispatch routing (sample vs unknown hidden game)
+    if USE_SOLVERS:
+        from solvers.dispatch import game_of
+        buf = _io.BytesIO()
+        f0.save(buf, format='JPEG')
+        obs_sample = _Obs(image=buf.getvalue(), elapsed_s=0.2,
+                          info={'description': 'Fly home through a lawless solar system', 'width': 320, 'height': 180})
+        obs_hidden = _Obs(image=buf.getvalue(), elapsed_s=0.2,
+                          info={'description': 'Totally unseen hidden competition game', 'width': 320, 'height': 180})
+        assert game_of(obs_sample) == 'asteroid_capitalist', f'bad sample routing: {game_of(obs_sample)}'
+        assert game_of(obs_hidden) is None, f'hidden game misrouted: {game_of(obs_hidden)}'
+
+    print('ALL 8 v6 OFFLINE UNIT TESTS PASSED!')
+
+
+if not RERUN:
+    _run_v6_unit_tests()
+'''
+
+
+HEADER_MD = """# GGA v6: Hybrid B20+ Generalist Agent (`Solvers + B2 Fixes + Looks + Lab + Turn-Race + Menu Recovery`)
+
+Built from the verified Apache-2.0 upstream stack (`goodpjw2008` B20, `ozertuu` v21 / `huikang` sample solvers, `kindasomethin` Turn Mode v2, `kalidenaiarys` Turn-Race guard, `dennis6886` conservative menu/loop recovery, `flexonafft` safe controller swap, `dfranzen` + `nihilisticneuralnet` Qwen3.8-Flash-Next SGLang serving).
+
+### Key `v6` Design Choices
+- **Hybrid routing (`USE_SOLVERS = True`)**: 4 verified sample-game pixel solvers + upgraded Qwen3.8-Flash-Next Generalist AI on 100% of hidden games (12 hidden Public + 16 hidden Private).
+- **4-Layer Hidden-Game Upgrades (all flag-gated)**:
+  1. **B2 Core Fixes**: `OURS_FIELDS`, `OURS_DIGIT_KEYS` (`tap 4 2`), `OURS_CTL_RESUME` (hit-flash resilience), `OURS_CTL_QUIET` (`15s`), `OURS_REFLECT`, `OURS_START_CAP`, `OURS_STALL_FRAME`.
+  2. **`Looks` Appearance Tracking (`OURS_LOOKS = True`)**: Coach `OBJECTS:` boxes -> `s.see()` / `s.all()` (~4 ms/call).
+  3. **`LabWorker` Replay Sandbox (`LAB_ON = True`, SGLang `MAXREQ=4`, `MAMBA_CACHE=32`)**: 3rd async stream + isolated `lab_worker.py` subprocess on 30s recordings when score stagnates `>= 25s`, upgraded with **adaptive retry cooldown** (`15s` post-install, `20s -> 30s` on empty/refused rounds for `SCORE: ?` safety) and **`LAB_PROTECT_S = 12s` Coach/Lab ownership locks** (prevents stale Coach replies from overwriting Lab-verified controllers or Lab-audited `Looks` boxes).
+  4. **Turn-Race & Conservative Menu/Loop Recovery (`OURS_TURN_RACE`, `OURS_MENU_RECOVERY`, `OURS_SAFE_CTL_SWAP`)**: blocks delayed Coach toggle-undo clicks after Actor clicks, wipes stale menu notes on menu exit, detects confirmed-frozen `A-B-A-B` loops, and trials replacement controllers before dropping an active one.
+"""
+
+
+def build() -> None:
+    assert B20_PATH.is_file(), f"Missing pinned base notebook: {B20_PATH}"
+    nb_in = json.loads(B20_PATH.read_text())
+    cells_in = nb_in["cells"]
+    assert len(cells_in) == 38, f"Unexpected B20 cell count: {len(cells_in)}"
+
+    out_cells = [_md(HEADER_MD)]
+
+    # Keep cells 7..37 from B20 (Config -> SGLang -> Backends -> Agent -> lab_worker -> Lab -> o1 -> StartStep -> Solvers -> Dispatch -> Submit)
+    for idx in range(7, 38):
+        cell = cells_in[idx]
+        s = _src(cell)
+        if idx == 8:
+            cell = _set_src(cell, _patch_config(s))
+        elif idx == 15:
+            cell = _set_src(cell, _patch_agent(s))
+        elif idx == 17:
+            cell = _set_src(cell, _patch_lab(s))
+        elif idx == 35:
+            cell = _set_src(cell, _patch_dispatch(s))
+        elif idx == 36:
+            # Insert offline unit-test section right before "## 6. Submit"
+            out_cells.append(_md("## 5. Offline Unit Tests (runs on commit, skipped on rerun)"))
+            out_cells.append(_code(OFFLINE_TEST_CELL))
+        elif idx == 37:
+            cell = _set_src(cell, _patch_serve(s))
+        else:
+            cell = _set_src(cell, s)
+        out_cells.append(cell)
+
+    # Validate Python AST of every code cell (stripping %%writefile magic first line)
+    for i, c in enumerate(out_cells):
+        if c["cell_type"] != "code":
+            continue
+        code = _src(c)
+        lines = code.splitlines()
+        if lines and lines[0].startswith("%%writefile "):
+            code = "\n".join(lines[1:])
+        try:
+            ast.parse(code)
+        except SyntaxError as e:
+            raise AssertionError(f"SyntaxError in output cell {i}: {e}") from e
+
+    nb_out = {
+        "cells": out_cells,
+        "metadata": nb_in.get("metadata", {}),
+        "nbformat": nb_in.get("nbformat", 4),
+        "nbformat_minor": nb_in.get("nbformat_minor", 4),
+    }
+    OUT_PATH.write_text(json.dumps(nb_out, indent=1, ensure_ascii=False) + "\n")
+    print(f"Built {OUT_PATH} ({len(out_cells)} cells, {OUT_PATH.stat().st_size:,} bytes) — AST OK")
+
+
+if __name__ == "__main__":
+    build()
