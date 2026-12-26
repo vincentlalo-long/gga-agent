@@ -58,7 +58,7 @@ def _patch_config(src: str) -> str:
     src = _replace_once(
         src,
         "FULL_COMMIT = False   # True: start the model server in the commit run too (a full smoke test)",
-        "FULL_COMMIT = True    # True: start the model server in commit run to verify MAXREQ=4 + Lab on RTX Pro 6000\n"
+        "FULL_COMMIT = False   # False: fast commit (SGLang MAXREQ=4 verified in v1 -> 0.389 LB); RERUN=True always launches SGLang\n"
         "USE_SOLVERS = True    # True: Hybrid (4 sample solvers + Generalist AI); False: Pure Generalist",
         "config.FULL_COMMIT",
     )
