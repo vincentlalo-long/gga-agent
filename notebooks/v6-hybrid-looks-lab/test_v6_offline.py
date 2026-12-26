@@ -251,6 +251,42 @@ def _run_extra_review_focus_tests(ns: dict) -> None:
     ns["OURS_TURN_RACE"] = True
     assert b._turn_already_played(ns["parse_program"]("click 500 500"))
 
+    # v6.1 Red-Green: OURS_CTL_PENDING_PRESS and OURS_TURN_SCENE_GUARD
+    p = QwenAgent()
+    p.ctl = ns["Controller"](lambda s: "hold a", 'def control(s):\n    return "hold a"', 10.0)
+    p.ctl.last, p.ctl.last_t = "hold d 300; tap Space", 10.0
+    p.last_tool = "sequence"
+    p.run_entry = {"t": 10.0, "commit": 0.5}
+    p.commit_until = 10.5
+    obs_seq = Observation(
+        image=b"", elapsed_s=10.2, frame=204, program_left_s=0.3,
+        held={"keys": ["d"], "buttons": [], "pointer": None},
+        program=[
+            {"keys": ["d"], "buttons": [], "x": None, "y": None, "start_frame": 200, "end_frame": 206},
+            {"keys": ["Space"], "buttons": [], "x": None, "y": None, "start_frame": 206, "end_frame": 208},
+        ],
+        info={"fps": 20},
+    )
+    ns["OURS_CTL_PENDING_PRESS"] = False
+    assert not p._pending_press(obs_seq, 10.2), "OURS_CTL_PENDING_PRESS flag ineffective"
+    ns["OURS_CTL_PENDING_PRESS"] = True
+    assert p._pending_press(obs_seq, 10.2), "OURS_CTL_PENDING_PRESS=True failed"
+
+    # Verify OURS_TURN_SCENE_GUARD drops queued turn_ops on BIG_CHANGE
+    t_ag = QwenAgent()
+    buf_dark, buf_bright = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (320, 180), (5, 5, 5)).save(buf_dark, format="JPEG")
+    Image.new("RGB", (320, 180), (250, 250, 250)).save(buf_bright, format="JPEG")
+    obs_d = Observation(image=buf_dark.getvalue(), elapsed_s=1.0, info={"width": 320, "height": 180, "fps": 20, "grid_frames": 4})
+    obs_b = Observation(image=buf_bright.getvalue(), elapsed_s=1.4, info={"width": 320, "height": 180, "fps": 20, "grid_frames": 4})
+    t_ag.step(obs_d, gga_tools(320, 180))
+    t_ag.turn_hold = True
+    t_ag.turn_ops = ns["parse_program"]("click 500 500")
+    t_ag.turn_t = 1.0
+    dropped_before = ns["OURS_STATS"]["turn_scene_dropped"]
+    t_ag.step(obs_b, gga_tools(320, 180))
+    assert t_ag.turn_ops is None and ns["OURS_STATS"]["turn_scene_dropped"] == dropped_before + 1, "OURS_TURN_SCENE_GUARD failed to drop stale turn_ops on BIG_CHANGE"
+
     print("ALL EXTRA REVIEW-FOCUS & RED-GREEN TESTS PASSED!")
 
 

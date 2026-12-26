@@ -75,10 +75,12 @@ def _patch_agent(src: str) -> str:
         "OURS_SAFE_CTL_SWAP = True   # [v6] trial replacement controller on live view before dropping active one\n"
         "OURS_TURN_RACE = True       # [v6] suppress stale Coach re-click after Actor toggle click (kalidenaiarys)\n"
         "OURS_MENU_RECOVERY = True   # [v6] scoped menu-exit note wipe + frozen A-B-A-B loop + 3-fail menu alt (dennis6886)\n"
+        "OURS_CTL_PENDING_PRESS = True  # [v6.1] let controller scheduled sequence presses fire (<=0.6s, flexonafft)\n"
+        "OURS_TURN_SCENE_GUARD = True   # [v6.1] drop queued turn_ops on BIG_CHANGE so stale clicks never hit new screens\n"
         "LAB_PROTECT_S = 12.0        # [v6] protect Lab-installed controller from stale/blind Coach overwrites\n"
         "OURS_STATS = {\n"
         "    'reflect': 0, 'ctl_resume': 0, 'ctl_scene_stop': 0, 'fields_rescued': 0,\n"
-        "    'turn_race_blocked': 0, 'ctl_swap_blocked': 0,\n"
+        "    'turn_race_blocked': 0, 'turn_scene_dropped': 0, 'ctl_swap_blocked': 0, 'ctl_pending_press': 0,\n"
         "    'lab_ctl_protected': 0, 'lab_looks_protected': 0,\n"
         "    'menu_alt_used': 0, 'menu_notes_wiped': 0,\n"
         "}",
@@ -134,6 +136,14 @@ def _patch_agent(src: str) -> str:
         "agent.ctl_trial.first_error",
     )
 
+    # 2c. Tighten TURN_SETTLE_MAX_S from 3.0 -> 2.5s (faster turn cadence on animated boards)
+    src = _replace_once(
+        src,
+        "TURN_SETTLE_MAX_S = 3.0   # screen (3 grid points) or this much longer, before asking the coach again",
+        "TURN_SETTLE_MAX_S = 2.5   # [v6.1] screen (3 grid points) or this much longer, before asking the coach again",
+        "agent.turn_settle_max",
+    )
+
     # 3. Reset new per-game state in _new_game
     src = _replace_once(
         src,
@@ -154,7 +164,7 @@ def _patch_agent(src: str) -> str:
         "agent.new_game.lab_ownership",
     )
 
-    # 4. Scoped stale-menu note wipe on BIG_CHANGE
+    # 4. Scoped stale-menu note wipe + stale queued turn_ops drop on BIG_CHANGE
     src = _replace_once(
         src,
         "        if delta > BIG_CHANGE:\n"
@@ -162,11 +172,29 @@ def _patch_agent(src: str) -> str:
         "            if self.frames and self.steps > 2:",
         "        if delta > BIG_CHANGE:\n"
         "            self.coach_reply_can_act = False\n"
+        "            if OURS_TURN_SCENE_GUARD and self.turn_hold and self.turn_ops:\n"
+        "                self.turn_ops = None\n"
+        "                self.turn_until = el\n"
+        "                OURS_STATS['turn_scene_dropped'] += 1\n"
         "            if OURS_MENU_RECOVERY and self.notes and coach_reads_menu(self.notes):\n"
         "                self.notes = ''\n"
         "                OURS_STATS['menu_notes_wiped'] += 1\n"
         "            if self.frames and self.steps > 2:",
         "agent.step.menu_wipe",
+    )
+
+    # 4b. Pass obs into _ctl_step for _pending_press sequence-press protection
+    src = _replace_once(
+        src,
+        "        if self.ctl is not None and self.ctl.on:\n"
+        "            res = self._ctl_step(frame, el, delta, refused, W, H, skey)\n"
+        "            if res is not None:\n"
+        "                return res",
+        "        if self.ctl is not None and self.ctl.on:\n"
+        "            res = self._ctl_step(frame, el, delta, refused, W, H, skey, obs)\n"
+        "            if res is not None:\n"
+        "                return res",
+        "agent.step.ctl_obs",
     )
 
     # 5. Capture plan_view/plan_box/plan_size when dispatching Coach request
@@ -349,6 +377,74 @@ def _patch_agent(src: str) -> str:
         "                self._ctl_advice(out, owner='lab' if (lab_prot and _is_keep) else 'coach')\n"
         "            self._turn_advice(fields)",
         "agent.read_advice.guards",
+    )
+
+    # 10b. Add _pending_press and wire it into _ctl_step (from flexonafft)
+    src = _replace_once(
+        src,
+        "    # -- coach-written controllers (variant C) ---------------------------------------------------------\n"
+        "    def _ctl_step(self, frame, el, delta, refused, W, H, skey):\n"
+        "        \"\"\"One controller call; (action, pad) while it plays, None once it has handed back to the actor.\"\"\"\n"
+        "        c = self.ctl\n"
+        "        why = ('scene change' if delta > BIG_CHANGE else\n"
+        "               'input refused: ' + refused[:60] if refused else\n"
+        "               'not renewed by the coach' if el - c.renewed > CTL_MAX_S else '')\n"
+        "        if not why:\n"
+        "            self.ctl_prev, self.ctl_cur = self.ctl_cur, (self.ctl_vnow if self.ctl_vnow is not None\n"
+        "                                                        else ctl_view(frame, self.fbox))\n"
+        "            c.still = c.still + 1 if ctl_still(self.ctl_cur, self.ctl_prev) else 0\n"
+        "            self.frozen, self.win_active = c.still, 0.0\n"
+        "            if c.still >= CTL_STILL:\n"
+        "                why = 'frozen screen'\n"
+        "        if not why:\n"
+        "            text, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.ctl_track)",
+        "    # -- coach-written controllers (variant C) ---------------------------------------------------------\n"
+        "    def _pending_press(self, obs, el):\n"
+        "        \"\"\"[v6.1 from flexonafft] True if controller's running sequence has an unexecuted press within 0.6 s.\"\"\"\n"
+        "        if not OURS_CTL_PENDING_PRESS or obs is None or self.ctl is None:\n"
+        "            return False\n"
+        "        program = getattr(obs, 'program', None)\n"
+        "        frame = getattr(obs, 'frame', None)\n"
+        "        if (not program or frame is None or self.last_tool != 'sequence'\n"
+        "                or not self.run_entry or self.run_entry['t'] != self.ctl.last_t\n"
+        "                or getattr(obs, 'program_left_s', 0) <= 0\n"
+        "                or (getattr(obs, 'last_action', None) or {}).get('dropped')):\n"
+        "            return False\n"
+        "        fps = (obs.info or {}).get('fps', 20)\n"
+        "        start = self.commit_until - self.run_entry['commit']\n"
+        "        remaining = round((start + 0.6 - el) * fps)\n"
+        "        if remaining <= 0:\n"
+        "            return False\n"
+        "        held = getattr(obs, 'held', None) or program[0]\n"
+        "        for step in program[1:]:\n"
+        "            if step['start_frame'] > frame + remaining:\n"
+        "                break\n"
+        "            if (set(step['keys']).difference(held.get('keys', ())) or\n"
+        "                    set(step['buttons']).difference(held.get('buttons', ()))):\n"
+        "                return True\n"
+        "            held = step\n"
+        "        return False\n\n"
+        "    def _ctl_step(self, frame, el, delta, refused, W, H, skey, obs=None):\n"
+        "        \"\"\"One controller call; (action, pad) while it plays, None once it has handed back to the actor.\"\"\"\n"
+        "        c = self.ctl\n"
+        "        why = ('scene change' if delta > BIG_CHANGE else\n"
+        "               'input refused: ' + refused[:60] if refused else\n"
+        "               'not renewed by the coach' if el - c.renewed > CTL_MAX_S else '')\n"
+        "        if not why:\n"
+        "            self.ctl_prev, self.ctl_cur = self.ctl_cur, (self.ctl_vnow if self.ctl_vnow is not None\n"
+        "                                                        else ctl_view(frame, self.fbox))\n"
+        "            c.still = c.still + 1 if ctl_still(self.ctl_cur, self.ctl_prev) else 0\n"
+        "            self.frozen, self.win_active = c.still, 0.0\n"
+        "            if c.still >= CTL_STILL:\n"
+        "                why = 'frozen screen'\n"
+        "        if not why:\n"
+        "            if self._pending_press(obs, el):\n"
+        "                self.mode = 'ctl'\n"
+        "                self.last_action = '[ctl] pending press: ' + c.last\n"
+        "                OURS_STATS['ctl_pending_press'] += 1\n"
+        "                return Action('skip'), 0.0\n"
+        "            text, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.ctl_track)",
+        "agent.ctl_step.pending_press",
     )
 
     # 11. Safe replacement trial + ownership stamping in _ctl_advice
@@ -596,6 +692,8 @@ def _patch_lab(src: str) -> str:
         "                out = self._turn(convo, k == LAB_STEPS - 1)",
         "    def _round(self, convo, frames, images, text, views, items, my_epoch):\n"
         "        t0, tested, named = time.time(), None, {}\n"
+        "        msg_len = len(convo['messages'])\n"
+        "        completed = False\n"
         "        def _cancelled():\n"
         "            return self.epoch != my_epoch\n"
         "        def reload():\n"
@@ -623,11 +721,14 @@ def _patch_lab(src: str) -> str:
     )
     src = _replace_once(
         src,
+        "            return (tested, named) if tested else None\n"
         "        finally:\n"
         "            OURS_STATS['lab_seconds'] += time.time() - t0",
+        "            completed = True\n"
+        "            return (tested, named) if tested else None\n"
         "        finally:\n"
-        "            if convo['messages'] and convo['messages'][-1].get('role') == 'user':\n"
-        "                convo['messages'].pop()\n"
+        "            if not completed:\n"
+        "                del convo['messages'][msg_len:]\n"
         "            if self._stop_after_round or self.epoch != my_epoch:\n"
         "                self._stop_after_round = False\n"
         "                self.worker.stop()\n"
@@ -1057,7 +1158,34 @@ def _run_v6_unit_tests():
     alt = menu_alternative('menu_k', 'click 500 500', a.log, 4, True)
     assert alt == 'tap Enter', f'unexpected menu_alternative: {alt}'
 
-    # 8. Dispatch routing (sample vs unknown hidden game)
+    # 8. Dispatch routing (sample vs unknown hidden game) + v6.1 pending-press & turn-scene guards
+    a = QwenAgent()
+    a.ctl = Controller(lambda s: 'hold a', 'def control(s):\n    return "hold a"', 10.0)
+    a.ctl.last, a.ctl.last_t = 'hold d 300; tap Space', 10.0
+    a.last_tool = 'sequence'
+    a.run_entry = {'t': 10.0, 'commit': 0.5}
+    a.commit_until = 10.5
+    obs_seq = _Obs(
+        image=b'', elapsed_s=10.2, frame=204, program_left_s=0.3,
+        held={'keys': ['d'], 'buttons': [], 'pointer': None},
+        program=[
+            {'keys': ['d'], 'buttons': [], 'x': None, 'y': None, 'start_frame': 200, 'end_frame': 206},
+            {'keys': ['Space'], 'buttons': [], 'x': None, 'y': None, 'start_frame': 206, 'end_frame': 208},
+        ],
+        info={'fps': 20},
+    )
+    assert a._pending_press(obs_seq, 10.2), '_pending_press failed to protect scheduled Space press'
+    obs_hold_only = _Obs(
+        image=b'', elapsed_s=10.2, frame=204, program_left_s=0.3,
+        held={'keys': ['d'], 'buttons': [], 'pointer': None},
+        program=[
+            {'keys': ['d'], 'buttons': [], 'x': None, 'y': None, 'start_frame': 200, 'end_frame': 210},
+            {'keys': [], 'buttons': [], 'x': None, 'y': None, 'start_frame': 210, 'end_frame': 210},
+        ],
+        info={'fps': 20},
+    )
+    assert not a._pending_press(obs_hold_only, 10.2), '_pending_press falsely blocked plain release/hold'
+
     if USE_SOLVERS:
         from solvers.dispatch import game_of
         buf = _io.BytesIO()
@@ -1069,7 +1197,7 @@ def _run_v6_unit_tests():
         assert game_of(obs_sample) == 'asteroid_capitalist', f'bad sample routing: {game_of(obs_sample)}'
         assert game_of(obs_hidden) is None, f'hidden game misrouted: {game_of(obs_hidden)}'
 
-    print('ALL 8 v6 OFFLINE UNIT TESTS PASSED!')
+    print('ALL 8 v6.1 OFFLINE UNIT TESTS PASSED!')
 
 
 if not RERUN:
@@ -1077,17 +1205,15 @@ if not RERUN:
 '''
 
 
-HEADER_MD = """# GGA v6: Hybrid B20+ Generalist Agent (`Solvers + B2 Fixes + Looks + Lab + Turn-Race + Menu Recovery`)
+HEADER_MD = """# GGA v6.1: Hybrid B20+ Generalist Agent (`Solvers + B2 Fixes + Looks + Lab + Turn-Race + Pending-Press + Menu Recovery`)
 
-Built from the verified Apache-2.0 upstream stack (`goodpjw2008` B20, `ozertuu` v21 / `huikang` sample solvers, `kindasomethin` Turn Mode v2, `kalidenaiarys` Turn-Race guard, `dennis6886` conservative menu/loop recovery, `flexonafft` safe controller swap, `dfranzen` + `nihilisticneuralnet` Qwen3.8-Flash-Next SGLang serving).
+Built from the verified Apache-2.0 upstream stack (`goodpjw2008` B20, `ozertuu` v21 / `huikang` sample solvers, `kindasomethin` Turn Mode v2, `kalidenaiarys` Turn-Race guard, `dennis6886` conservative menu/loop recovery, `flexonafft` safe controller swap & pending-press protection, `evgendvorkin` turn cadence, `dfranzen` + `nihilisticneuralnet` Qwen3.8-Flash-Next SGLang serving).
 
-### Key `v6` Design Choices
-- **Hybrid routing (`USE_SOLVERS = True`)**: 4 verified sample-game pixel solvers + upgraded Qwen3.8-Flash-Next Generalist AI on 100% of hidden games (12 hidden Public + 16 hidden Private).
-- **4-Layer Hidden-Game Upgrades (all flag-gated)**:
-  1. **B2 Core Fixes**: `OURS_FIELDS`, `OURS_DIGIT_KEYS` (`tap 4 2`), `OURS_CTL_RESUME` (hit-flash resilience), `OURS_CTL_QUIET` (`15s`), `OURS_REFLECT`, `OURS_START_CAP`, `OURS_STALL_FRAME`.
-  2. **`Looks` Appearance Tracking (`OURS_LOOKS = True`)**: Coach `OBJECTS:` boxes -> `s.see()` / `s.all()` (~4 ms/call).
-  3. **`LabWorker` Replay Sandbox (`LAB_ON = True`, SGLang `MAXREQ=4`, `MAMBA_CACHE=32`)**: 3rd async stream + isolated `lab_worker.py` subprocess on 30s recordings when score stagnates `>= 25s`, upgraded with **adaptive retry cooldown** (`15s` post-install, `20s -> 30s` on empty/refused rounds for `SCORE: ?` safety) and **`LAB_PROTECT_S = 12s` Coach/Lab ownership locks** (prevents stale Coach replies from overwriting Lab-verified controllers or Lab-audited `Looks` boxes).
-  4. **Turn-Race & Conservative Menu/Loop Recovery (`OURS_TURN_RACE`, `OURS_MENU_RECOVERY`, `OURS_SAFE_CTL_SWAP`)**: blocks delayed Coach toggle-undo clicks after Actor clicks, wipes stale menu notes on menu exit, detects confirmed-frozen `A-B-A-B` loops, and trials replacement controllers before dropping an active one.
+### Key `v6.1` Refinements (on top of `v6` = `0.389` Public LB)
+- **`OURS_CTL_PENDING_PRESS = True`**: Controller 5 Hz loop inspects `obs.program[1:]` and lets scheduled sequence key/button presses fire within `<= 0.6s` instead of cancelling its own combos/clicks on the next tick; ordinary holds stay 100% interruptible.
+- **`OURS_TURN_SCENE_GUARD = True`**: Drops stale queued `turn_ops` on `BIG_CHANGE` so turn-mode never clicks old coordinates onto a newly transitioned level/menu/game-over screen.
+- **`Lab._round` exception-only rollback**: Preserves final replay feedback across normal multi-round Lab conversations while rolling back cleanly on exception/cancellation.
+- **`TURN_SETTLE_MAX_S = 2.5`**: Faster turn-based cadence on softly animated boards (`-0.5s` wait per turn).
 """
 
 
