@@ -1,102 +1,102 @@
-# Phiên bản v5: Pure Generalist Qwen3.8-Flash-Next (Stateful Coach và AutoPILOT)
+# Version v5: Pure Generalist Qwen3.8-Flash-Next (Stateful Coach and AutoPILOT)
 
-Tài liệu kỹ thuật cho phiên bản **v5 (`v5-pure-ozertuu`)** trong dự án Generalist Gaming Agent (GGA), được triển khai tại [gga-v5-pure-generalist-qwen38.ipynb](./gga-v5-pure-generalist-qwen38.ipynb) với cấu hình thực thi tại [kernel-metadata.json](./kernel-metadata.json). Phiên bản này thiết lập mốc chuẩn **Pure Generalist** (tổng quát thuần túy, không sử dụng bất kỳ bộ giải viết tay nào cho 4 trò chơi mẫu), đạt **Public LB `0.189`** (tăng **5.25 lần** so với mức `0.036` của v4) với thời gian commit notebook rút xuống **29 giây**.
+Technical documentation for version **v5 (`v5-pure-ozertuu`)** of the Generalist Gaming Agent (GGA) project, implemented in [gga-v5-pure-generalist-qwen38.ipynb](./gga-v5-pure-generalist-qwen38.ipynb) with execution metadata in [kernel-metadata.json](./kernel-metadata.json). This version establishes the **Pure Generalist** benchmark (zero handwritten solvers for the 4 public sample games), achieving **Public LB `0.189`** (a **5.25x** increase over v4's `0.036`) while reducing notebook commit time to **29 seconds**.
 
-## 1. Đặt vấn đề và động lực thiết kế
+## 1. Problem Statement and Design Motivation
 
-Trong bài toán GGA, tác tử phải chơi liên tiếp các trò chơi trình duyệt chưa từng thấy ở tần số quan sát cố định $5\text{ Hz}$ (mỗi bước cách nhau $200\text{ ms}$) trong thời gian thực mà môi trường không dừng chờ suy luận. Ở phiên bản v4 (`v3-sglang-actor-coach`, Public LB `0.036`, thời gian khởi động `691s`), hệ thống Qwen3.8-Flash-Next trên SGLang tuy đã loại bỏ bộ giải mẫu nhưng vẫn bộc lộ bốn điểm nghẽn cấu trúc:
+In the GGA benchmark, an agent plays a sequence of unseen browser games at a fixed observation cadence of $5\,\mathrm{Hz}$ ($200\,\mathrm{ms}$ per step) in real time without pausing the environment for inference. In v4 (`v3-sglang-actor-coach`, Public LB `0.036`, `691s` startup), running Qwen3.8-Flash-Next on SGLang without sample solvers exposed four structural bottlenecks:
 
-1. **Đánh đồng tín hiệu đánh giá giữa Public LB và Private LB**: Tập kiểm tra công khai gồm $16$ trò chơi, trong đó có $4$ trò chơi mẫu đã biết trước. Các giải pháp ghép 4 bộ giải pixel viết tay có thể nâng Public LB thêm khoảng $0.18$ đến $0.25$ điểm, nhưng hoàn toàn không đóng góp vào Private LB (vốn không chứa 4 trò chơi mẫu). Động lực của v5 (Option A) là loại bỏ toàn bộ `solvers/` và bộ định tuyến `Dispatch` để $100\%$ trò chơi đi qua một tác tử tổng quát duy nhất `StartStepAgent(QwenAgent)`, đo trực tiếp năng lực tổng quát hóa thật sự trên bảng xếp hạng.
-2. **Lệch pha quy gán phản hồi đầu vào (off-by-one) và cắt đứt chuỗi lệnh**: Trong kiến trúc Actor/Coach thế hệ cũ, mọi phản hồi gửi ở bước $t_{k-1}$ chỉ có hiệu lực ở điểm lưới kế tiếp $t_k$, dẫn đến việc nhật ký thay đổi màn hình, bộ nhớ hành động vô hiệu (`noop`) và bộ phát hiện lặp bị lệch một bước. Đồng thời, chu kỳ gọi Actor khoảng $0.4\text{ s}$ ghi đè ngay lập tức chương trình đang chạy, khiến các tổ hợp lệnh dài hơn $0.4\text{ s}$ không bao giờ hoàn tất.
-3. **Băng thông điều khiển VLM quá chậm cho game hành động thời gian thực**: Thử nghiệm đo độ trễ trên trò chơi `off_line` ghi nhận trong mã nguồn cho thấy điểm số của tác tử hoàn hảo giảm từ `0.825` (độ trễ $0\text{ s}$) xuống `0.259` ($0.4\text{ s}$) và `0.118` ($1.25\text{ s}$). Tần số ra quyết định $\approx 2\text{ Hz}$ của VLM không đủ cho các trò chơi bắn súng, né đạn, lái xe hoặc đỡ bóng; ngược lại, các trò chơi theo lượt dùng chuột lại dễ bị phá hỏng bởi các cú nhấp mù của Actor chạy liên tục.
-4. **Chi phí khởi động và tính ổn định hạ tầng SGLang trên RTX Pro 6000**: Việc cài đặt wheelhouse và biên dịch lại nhân CUDA SM120 khiến thời gian khởi động kéo dài và rủi ro vượt trần $15$ phút của máy chủ suy luận Kaggle.
+1. **Confounded evaluation signal between Public LB and Private LB**: The public test set contains $16$ games, including $4$ known sample games. Adding $4$ handwritten pixel solvers inflates Public LB by roughly $0.18$ to $0.25$ points while contributing zero gain to Private LB (which excludes the $4$ sample games). Version v5 (Option A) removes `solvers/` and the `Dispatch` router entirely so that $100\%$ of games run through a single generalist agent, `StartStepAgent(QwenAgent)`, measuring pure generalization directly on the leaderboard.
+2. **Off-by-one input attribution and premature sequence truncation**: In the previous Actor/Coach loop, any input sent at step $t_{k-1}$ only took effect at the next grid point $t_k$. As a result, screen-change logs, no-op memory (`noop`), and loop detection were shifted by one step. At the same time, calling the Actor every $\approx 0.4\,\mathrm{s}$ immediately overwrote the active program, preventing multi-step sequences longer than $0.4\,\mathrm{s}$ from completing.
+3. **Insufficient VLM control bandwidth for real-time action games**: A local latency benchmark on `off_line` recorded in the notebook shows that a perfect scripted player drops from `0.825` ($0\,\mathrm{s}$ delay) to `0.259` ($0.4\,\mathrm{s}$ delay) and `0.118` ($1.25\,\mathrm{s}$ delay). A $\approx 2\,\mathrm{Hz}$ VLM decision rate is too slow for shooters, bullet dodging, driving, or paddle games; conversely, turn-based mouse games break when a continuously firing Actor injects blind clicks.
+4. **SGLang startup overhead and infrastructure fragility on RTX Pro 6000**: Installing wheelhouses and recompiling SM120 CUDA kernels prolonged startup and risked hitting Kaggle's $15$-minute inference server deadline.
 
-Để giải quyết đồng bộ bốn bài toán trên, v5 tích hợp kiến trúc từ hệ sinh thái công khai (`ozertuu`, `kindasomethin`, `kozykappa`, `lightningv08`, `nihilisticneuralnet`, `dfranzen`) gồm năm trụ cột: bộ vượt màn hình mở đầu `StartStepAgent`, căn chỉnh pha `run_entry`/`next_entry` kèm cửa sổ commit động, Stateful 64k Thinking Coach với bộ nhớ tiền tố `CoachConvo`, chế độ theo lượt Turn Mode v2, và bộ điều khiển Python vòng kín $5\text{ Hz}$ theo hướng AutoPILOT.
+To address all four bottlenecks together, v5 integrates architectural components from the public GGA ecosystem (`ozertuu`, `kindasomethin`, `kozykappa`, `lightningv08`, `nihilisticneuralnet`, `dfranzen`) around five pillars: the `StartStepAgent` opening-screen wrapper, `run_entry`/`next_entry` phase alignment with a dynamic program commit window, a Stateful 64k Thinking Coach backed by prefix-cached `CoachConvo`, Turn Mode v2, and a closed-loop $5\,\mathrm{Hz}$ Python AutoPILOT controller.
 
-## 2. Mô hình hóa toán học và kiến trúc
+## 2. Mathematical Formulation and System Architecture
 
-### 2.1. Phân rã điểm Public LB và Private LB cho tác tử tổng quát thuần túy
+### 2.1. Pure Generalist Public LB and Private LB Decomposition
 
-Gọi $s_i \in [0, 1]$ là điểm chuẩn hóa bị chặn (capped normalized score) của trò chơi thứ $i$ giữa mốc không hành động ($0$) và mốc người chơi ($1$). Tập trò chơi Public LB gồm $\mathcal{S}_{\text{pub}} = \mathcal{S}_{\text{sample}} \cup \mathcal{S}_{\text{hidden,pub}}$ với $|\mathcal{S}_{\text{sample}}| = 4$, $|\mathcal{S}_{\text{hidden,pub}}| = 12$ và $|\mathcal{S}_{\text{pub}}| = 16$. Trong khi đó, tập xếp hạng cuối cùng $\mathcal{S}_{\text{priv}}$ thỏa mãn $\mathcal{S}_{\text{priv}} \cap \mathcal{S}_{\text{sample}} = \emptyset$.
+Let $s_i \in [0, 1]$ denote the capped normalized score of game $i$ between the no-op baseline ($0$) and human performance ($1$). The Public LB suite partitions into $\mathcal{S}_{\mathrm{pub}} = \mathcal{S}_{\mathrm{sample}} \cup \mathcal{S}_{\mathrm{hidden}}$, where $\lvert \mathcal{S}_{\mathrm{sample}} \rvert = 4$, $\lvert \mathcal{S}_{\mathrm{hidden}} \rvert = 12$, and $\lvert \mathcal{S}_{\mathrm{pub}} \rvert = 16$. The final ranking suite $\mathcal{S}_{\mathrm{priv}}$ satisfies $\mathcal{S}_{\mathrm{priv}} \cap \mathcal{S}_{\mathrm{sample}} = \emptyset$.
 
-Với một hệ thống lai (hybrid) gắn 4 bộ giải cứng đạt $s_i^{\text{solver}} \approx 1$, điểm Public LB bị chi phối bởi thành phần không chuyển giao được sang Private LB:
-
-$$
-\text{LB}_{\text{pub}}^{\text{hybrid}} = \frac{1}{16}\left(\sum_{i \in \mathcal{S}_{\text{sample}}} s_i^{\text{solver}} + \sum_{j \in \mathcal{S}_{\text{hidden,pub}}} s_j^{\text{gen}}\right) \approx \frac{4}{16} + \frac{12}{16}\bar{s}_{\text{hidden,pub}}^{\text{gen}}
-$$
-
-Trong v5, toàn bộ 4 bộ giải cứng bị loại bỏ nên mọi trò chơi đều sử dụng chính sách tổng quát $s_i = s_i^{\text{gen}}$:
+For a hybrid agent equipped with $4$ hardcoded sample solvers attaining $s_i^{\mathrm{solver}} \approx 1$, the Public LB score is dominated by a component that does not transfer to Private LB:
 
 $$
-\text{LB}_{\text{pub}}^{\text{v5}} = \frac{1}{16}\sum_{i=1}^{16} s_i^{\text{gen}} = 0.189
+\mathrm{LB}_{\mathrm{pub}}^{\mathrm{hybrid}} = \frac{1}{16}\left(\sum_{i \in \mathcal{S}_{\mathrm{sample}}} s_i^{\mathrm{solver}} + \sum_{j \in \mathcal{S}_{\mathrm{hidden}}} s_j^{\mathrm{gen}}\right) \approx \frac{4}{16} + \frac{12}{16}\bar{s}_{\mathrm{hidden}}^{\mathrm{gen}}
 $$
 
-Hệ quả là toàn bộ giá trị `0.189` là tín hiệu tổng quát hóa thuần túy (100% generalist signal), phản ánh trực tiếp hiệu quả cải thiện kiến trúc từ v4 (`0.036`) sang v5 mà không bị nhiễu bởi điểm cộng cứng từ 4 trò chơi mẫu.
-
-### 2.2. Căn chỉnh pha quy gán đầu vào tại điểm lưới lockstep $t_k$
-
-Môi trường GGA vận hành theo bước lưới lockstep $\Delta t_{\text{grid}} = 0.2\text{ s}$ tại các thời điểm $t_0 < t_1 < \dots < t_k$. Tại thời điểm $t_k$, tác tử nhận ảnh khung hình $I_k$, chuyển về ảnh xám độ phân giải thấp $S_k \in [0, 1]^{54 \times 96}$ (`_small`) và đo mức biến đổi khung hình liên bước cùng chuyển động nội cửa sổ (từ `obs.frames`):
+In v5, all $4$ sample solvers are removed, so every game executes the generalist policy $s_i = s_i^{\mathrm{gen}}$:
 
 $$
-\delta_k = \frac{1}{54 \times 96}\sum_{u,v}\left|S_k(u,v) - S_{k-1}(u,v)\right|, \qquad \alpha_k = \max(\delta_k, m_k)
+\mathrm{LB}_{\mathrm{pub}}^{\mathrm{v5}} = \frac{1}{16}\sum_{i=1}^{16} s_i^{\mathrm{gen}} = 0.189
 $$
 
-Do hành động $a_{k-1}$ gửi đi khi xử lý $o_{k-1}$ chỉ bắt đầu thực thi tại điểm lưới kế tiếp $t_k$, biến đổi hình ảnh $(\delta_k, \alpha_k)$ quan sát được tại $t_k$ thuộc về chương trình $e_{\text{run}}$ đang chạy trong khoảng $[t_{k-1}, t_k)$, không thuộc về $e_{\text{next}}$ (chương trình vừa được gửi ở $t_{k-1}$). Vòng cập nhật trạng thái trong `QwenAgent._step()` thực thi chuyển dịch hai thanh ghi:
+The entire `0.189` score therefore represents pure generalist signal, directly quantifying the architectural jump from v4 (`0.036`) without hardcoded score offsets from the $4$ sample games.
+
+### 2.2. Off-by-One Phase Alignment at Lockstep Grid Points
+
+The GGA environment steps on a lockstep grid with interval $\Delta t_{\mathrm{grid}} = 0.2\,\mathrm{s}$ at timestamps $t_0 < t_1 < \dots < t_k$. At timestamp $t_k$, the agent receives RGB frame $I_k$, downsamples it to a grayscale thumbnail $S_k \in [0, 1]^{54 \times 96}$ (`_small`), and measures both inter-step frame change and intra-window motion $m_k$ (from `obs.frames`):
+
+$$
+\delta_k = \frac{1}{54 \times 96}\sum_{u,v}\left\lvert S_k(u,v) - S_{k-1}(u,v)\right\rvert, \qquad \alpha_k = \max(\delta_k, m_k)
+$$
+
+Because an action $a_{k-1}$ emitted while processing $o_{k-1}$ only begins executing at the next grid point $t_k$, the visual change $(\delta_k, \alpha_k)$ observed at $t_k$ belongs to the active program $e_{\mathrm{run}}$ (`run_entry`) that ran over $[t_{k-1}, t_k)$, not to $e_{\mathrm{next}}$ (`next_entry`, just dispatched at $t_{k-1}$). Letting $c_{\mathrm{run}}$ and $a_{\mathrm{run}}$ denote the `.change` and `.active` fields of `run_entry`, `QwenAgent._step()` executes a two-register shift:
 
 $$
 \begin{aligned}
-e_{\text{run}}.\text{change} &\leftarrow \max(e_{\text{run}}.\text{change},\; \delta_k), & e_{\text{run}}.\text{active} &\leftarrow \max(e_{\text{run}}.\text{active},\; \alpha_k) \\
-\text{nếu } e_{\text{next}} \neq \varnothing:\quad & \text{finalize}(e_{\text{run}}), & (e_{\text{run}}, e_{\text{next}}) &\leftarrow (e_{\text{next}}, \varnothing)
+c_{\mathrm{run}} &\leftarrow \max(c_{\mathrm{run}},\; \delta_k), & a_{\mathrm{run}} &\leftarrow \max(a_{\mathrm{run}},\; \alpha_k) \\
+\mathrm{if}\; e_{\mathrm{next}} \neq \varnothing:\quad & \mathrm{finalize}(e_{\mathrm{run}}), & (e_{\mathrm{run}}, e_{\mathrm{next}}) &\leftarrow (e_{\mathrm{next}}, \varnothing)
 \end{aligned}
 $$
 
-Trong hàm `_finish(e_run)`, nếu $e_{\text{run}}.\text{active} < \varepsilon_{\text{frozen}} = 0.004$ (`FROZEN_EPS`), lệnh tương ứng mới được đưa vào tập vô hiệu $\mathcal{N}(h(S_{k-1}))$ theo khóa băm thô `_screen_key` (lưới $9 \times 16$, lượng tử hóa $8$ mức). Cách tách biệt `run_entry` và `next_entry` khử hoàn toàn lỗi lệch pha 1 bước trong nhật ký `_log_text`, cảnh báo no-op và bộ phát hiện vòng lặp `_looping()`.
+Inside `_finish(e_run)`, only when $a_{\mathrm{run}} < \varepsilon_{\mathrm{frozen}} = 0.004$ (`FROZEN_EPS`) is the command recorded in the no-op set $\mathcal{N}(h(S_{k-1}))$ indexed by the coarse hash `_screen_key` ($9 \times 16$ grid, $8$-level quantization). Separating `run_entry` from `next_entry` eliminates the one-step lag in `_log_text`, no-op warnings, and `_looping()` detection.
 
-### 2.3. Ước lượng độ trễ EMA và cửa sổ cam kết chương trình (Program Commit Window)
+### 2.3. EMA Latency Estimation and Program Commit Window
 
-Khi chương trình $e_{\text{next}}$ chuyển sang trạng thái thực thi `run_entry` tại thời điểm $t_k$, độ trễ thực tế từ lúc gửi đến lúc bắt đầu chạy là $\ell_k = t_k - t_{\text{send}}(e_{\text{run}})$. Tác tử ước lượng độ trễ này bằng trung bình trượt hàm mũ (EMA) bị chặn:
-
-$$
-\hat{\ell}_k = \operatorname{clip}\!\Big(0.7\,\hat{\ell}_{k-1} + 0.3\,(t_k - t_{\text{send}}(e_{\text{run}})),\; 0.2,\; 1.5\Big), \qquad \hat{\ell}_0 = 0.4\text{ s}
-$$
-
-Với mỗi chuỗi lệnh `sequence` được biên dịch bởi `Compiler.sequence()`, thời lượng cam kết chỉ tính phần có thời hạn $T_{\text{committed}} = \max(0, T_{\text{total}} - T_{\text{open}})$ (loại trừ lệnh `hold` mở ở cuối vốn dùng `TRAIL_HOLD_MS = 1600` ms) và bị chặn trên bởi `COMMIT_MAX_S = 1.8` s:
+When `next_entry` promotes to `run_entry` at timestamp $t_k$, the realized dispatch-to-start latency is $\ell_k = t_k - t_{\mathrm{send}}(e_{\mathrm{run}})$. The agent tracks this latency with a clipped exponential moving average (EMA):
 
 $$
-t_{\text{commit}} = t_k + \min\!\left(\frac{T_{\text{committed}}}{1000},\; 1.8\right)
+\hat{\ell}_k = \operatorname{clip}\!\Big(0.7\,\hat{\ell}_{k-1} + 0.3\,(t_k - t_{\mathrm{send}}(e_{\mathrm{run}})),\; 0.2,\; 1.5\Big), \qquad \hat{\ell}_0 = 0.4\,\mathrm{s}
 $$
 
-Ở các bước quan sát tiếp theo tại thời điểm $t$, tác tử giữ nguyên chương trình đang chạy bằng cách trả về `Action('skip')` (`mode = 'commit'`, `pad = 0.0`) chừng nào điều kiện sau còn thỏa mãn:
+For each `sequence` compiled by `Compiler.sequence()`, the committed duration counts only the timed prefix $T_{\mathrm{committed}} = \max(0, T_{\mathrm{total}} - T_{\mathrm{open}})$ (excluding any trailing open-ended `hold`, which lasts `TRAIL_HOLD_MS = 1600` ms) and is capped at `COMMIT_MAX_S = 1.8` s:
 
 $$
-t + \hat{\ell}_k < t_{\text{commit}} - \epsilon \quad \wedge \quad \delta_k \le \Delta_{\text{big}} \quad \wedge \quad \neg \text{refused}_k
+t_{\mathrm{commit}} = t_k + \min\!\left(\frac{T_{\mathrm{committed}}}{1000},\; 1.8\right)
 $$
 
-với biên an toàn $\epsilon = 0.05\text{ s}$ và ngưỡng chuyển cảnh lớn $\Delta_{\text{big}} = 0.22$ (`BIG_CHANGE`). Nhờ bù trừ trước $\hat{\ell}_k$, VLM Actor được đánh thức sớm vừa đủ để lời gọi kế tiếp hạ cánh đúng thời điểm phần cam kết của chuỗi lệnh hiện tại kết thúc, đồng thời ngắt ngay nếu xảy ra chuyển cảnh hoặc từ chối lệnh.
-
-### 2.4. Băng thông điều khiển 5 Hz của AutoPILOT so với nhịp ~2 Hz của VLM Actor
-
-Trong chế độ VLM Actor thông thường, mỗi chu kỳ phản hồi tốn thời gian suy luận cộng đệm đồng bộ `ACT_SECONDS = 0.25` s (thực tế thường đạt $T_{\text{act}} \approx 0.4\text{ đến }0.5\text{ s}$), tương ứng tần số điều khiển vòng kín:
+On subsequent observations at time $t$, the agent lets the active program run undisturbed by returning `Action('skip')` (`mode = 'commit'`, `pad = 0.0`) while the following condition holds:
 
 $$
-f_{\text{act}} = \frac{1}{T_{\text{act}}} \approx 2.0\text{ đến }2.5\text{ Hz} < f_{\text{grid}} = \frac{1}{\Delta t_{\text{grid}}} = 5.0\text{ Hz}
+t + \hat{\ell}_k < t_{\mathrm{commit}} - \epsilon \quad \wedge \quad \delta_k \le \Delta_{\mathrm{big}} \quad \wedge \quad \neg r_k
 $$
 
-Ngược lại, bộ điều khiển Python `control(s)` do Coach sinh ra chạy trực tiếp trên CPU tại mọi điểm lưới quan sát với giới hạn thời gian thực thi $\tau_{\text{ctl}} \le 0.12\text{ s} < \Delta t_{\text{grid}}$ và không chèn đệm (`pad = 0.0`), khôi phục trọn vẹn băng thông $f_{\text{ctl}} = 5.0\text{ Hz}$ (nhanh hơn $2.0$ đến $2.5$ lần so với Actor).
+where $\epsilon = 0.05\,\mathrm{s}$ is the safety margin, $\Delta_{\mathrm{big}} = 0.22$ (`BIG_CHANGE`) is the scene-cut threshold, and $r_k$ indicates an action refusal by the environment. Subtracting $\hat{\ell}_k$ wakes the VLM Actor early enough for the next reply to land right as the committed segment ends, while still aborting immediately on scene transitions or refused actions.
 
-Để định vị đối tượng ở $5\text{ Hz}$, `CtlTracker` ước lượng dịch chuyển camera $(\Delta x_c, \Delta y_c)$ giữa hai khung hình xám có cửa sổ Hanning $W$ bằng tương quan pha FFT 2 chiều (`ctl_scene_shift`):
+### 2.4. AutoPILOT 5 Hz Control Bandwidth vs. VLM Actor ~2 Hz Rate
+
+In live VLM Actor mode, each cycle incurs inference latency plus the synchronization pad `ACT_SECONDS = 0.25` s (typically yielding $T_{\mathrm{act}} \approx 0.4$ to $0.5\,\mathrm{s}$), limiting closed-loop control bandwidth to:
 
 $$
-R(u, v) = \frac{\mathcal{F}\{W \cdot \tilde{I}_k\} \cdot \mathcal{F}\{W \cdot \tilde{I}_{k-1}\}^*}{\left|\mathcal{F}\{W \cdot \tilde{I}_k\} \cdot \mathcal{F}\{W \cdot \tilde{I}_{k-1}\}^*\right| + 10^{-9}}
+f_{\mathrm{act}} = \frac{1}{T_{\mathrm{act}}} \approx 2.0\text{ to }2.5\,\mathrm{Hz} < f_{\mathrm{grid}} = \frac{1}{\Delta t_{\mathrm{grid}}} = 5.0\,\mathrm{Hz}
 $$
 
-Đối với từng vết đối tượng (track) ghép theo màu và kích thước, chuyển động riêng đã khử cuộn cảnh là $\mathbf{r}_k = (\Delta x_k - \Delta x_c, \Delta y_k - \Delta y_c)$. Bộ theo dõi định danh người chơi `s.me()` bằng hệ số tương quan Pearson cực đại (độ trễ $0$ hoặc $1$ bước) giữa vector hướng phím $\mathbf{u}_k \in \mathbb{R}^2$ và $\mathbf{r}_k$, yêu cầu $r \ge 0.75$ (`CTL_ME_R`), hệ số khuếch đại $\text{gain} \ge 2.0$, tối thiểu `CTL_ME_N = 10` mẫu và `CTL_ME_EV = 3` lần đổi phím. Khi ngắm mục tiêu di động, hàm `s.lead(blob, dt)` sử dụng vận tốc làm mượt $\mathbf{v}_k = \frac{2\mathbf{v}_{\text{cur}} + \mathbf{v}_{\text{prev}}}{3}$ (chỉ hợp lệ khi $0.08 \le \Delta t \le 0.85\text{ s}$) để dự đoán tọa độ dẫn trước trên lưới $0\text{..}999$:
+By contrast, a Coach-authored Python `control(s)` function runs on CPU at every grid point under an execution budget of $\tau_{\mathrm{ctl}} \le 0.12\,\mathrm{s} < \Delta t_{\mathrm{grid}}$ with zero padding (`pad = 0.0`), restoring the full $f_{\mathrm{ctl}} = 5.0\,\mathrm{Hz}$ bandwidth ($2.0\times$ to $2.5\times$ faster than the Actor).
+
+To track objects at $5\,\mathrm{Hz}$, `CtlTracker` estimates global camera shift $(\Delta x_c, \Delta y_c)$ between consecutive grayscale frames weighted by a Hanning window $W$ via 2D FFT phase correlation (`ctl_scene_shift`):
+
+$$
+R(u, v) = \frac{\mathcal{F}\!\left(W \cdot \tilde{I}_k\right) \cdot \mathcal{F}\!\left(W \cdot \tilde{I}_{k-1}\right)^*}{\left\lvert \mathcal{F}\!\left(W \cdot \tilde{I}_k\right) \cdot \mathcal{F}\!\left(W \cdot \tilde{I}_{k-1}\right)^* \right\rvert + 10^{-9}}
+$$
+
+For each object track matched by color and size, scroll-compensated motion is $\mathbf{r}_k = (\Delta x_k - \Delta x_c, \Delta y_k - \Delta y_c)$. Player identification (`s.me()`) selects the track with maximum Pearson correlation (at lag $0$ or $1$) between directional key vector $\mathbf{u}_k \in \mathbb{R}^2$ and $\mathbf{r}_k$, requiring $r \ge 0.75$ (`CTL_ME_R`), motion gain $\ge 2.0$, at least `CTL_ME_N = 10` observations, and `CTL_ME_EV = 3` key changes. For intercepting moving targets, `s.lead(blob, dt)` computes a smoothed velocity $\mathbf{v}_k = \frac{2\mathbf{v}_{\mathrm{cur}} + \mathbf{v}_{\mathrm{prev}}}{3}$ (valid only when $0.08 \le \Delta t \le 0.85\,\mathrm{s}$) to predict the lead position on the $0$ to $999$ coordinate grid:
 
 $$
 \hat{\mathbf{p}}(t + \Delta t) = \operatorname{clip}\!\Big(\operatorname{round}\!\big(\mathbf{p}(t) + \operatorname{clip}(\mathbf{v}_k \cdot \min(\Delta t, 0.45),\; -100,\; 100)\big),\; 0,\; 999\Big)
 $$
 
-### 2.5. Sơ đồ luồng điều khiển tổng thể
+### 2.5. End-to-End Control Flow
 
 ```mermaid
 flowchart LR
@@ -112,105 +112,105 @@ flowchart LR
     CTL --> COMP["Compiler (sequence / single tool)"]
     TURN --> COMP
     ACT --> COMP
-    MENU --> ENV["GGA Browser Harness"]
+    MENU --> ENV["GGA Browser Runtime"]
     SKIP --> ENV
     COMP --> ENV
 ```
 
-## 3. Chi tiết triển khai
+## 3. Implementation Details
 
-### 3.1. Lớp vượt màn hình mở đầu (`StartStepAgent`)
+### 3.1. Opening-Screen Wrapper (`StartStepAgent`)
 
-Khái niệm `StartStepAgent(QwenAgent)` trong mô tả notebook được cài đặt cụ thể ở cell 20 qua lớp `Agent(TwoTierAgent)` kế thừa từ `o1_agent.py`, đặt trước `MODEL_AGENT = QwenAgent` và sử dụng ba mô đun viết ra `/kaggle/working/o1/`:
+The `StartStepAgent(QwenAgent)` layer described in the notebook is implemented in cell 20 via `Agent(TwoTierAgent)` inheriting from `o1_agent.py`, wrapping `MODEL_AGENT = QwenAgent` and built from three modules written under `/kaggle/working/o1/`:
 
-- **`o1_perception.py` (`Scene`)**: Giảm khung hình về lưới `GRID = (96, 60)` bằng phép nội suy `NEAREST` để giữ màu nét mảnh; lượng tử hóa $8$ mức/kênh (`>> 5`) để trích bố cục `ink()` (loại bỏ các màu nền chiếm từ `INK_SHARE = 0.10` diện tích trở lên, yêu cầu tối thiểu `MIN_INK = 0.01`), tính độ khớp menu `ink_match(menu)` và khoảng cách phân phối màu $64$ thùng `distance()`.
-- **`o1_actions.py` (`start_candidates`, `InputState`)**: Phân tích chuỗi mô tả `controls` để rút các phím khởi động (`Space`, `Enter`, ký tự in hoa gắn với từ khóa `start/play/restart/continue`) và sinh lưới quét nhấp chuột từ trên xuống bắt đầu ở cột giữa `START_CLICK_GRID` ($x \in \{50, 30, 70\}\%$, $y \in \{20, 26, \dots, 92\}\%$).
-- **`o1_agent.py` (`TwoTierAgent`) và cổng bảo vệ ở cell 20**: Nhận diện màn hình mở đầu trong cửa sổ `OPENING_WINDOW_S = 3.0` s với ngưỡng khớp `MENU_MATCH = 0.6`, phát ứng viên khởi động mỗi `START_EVERY = 2` bước trong `START_PATIENCE_S = 10.0` s đầu. Ở cell 20, các probe menu chỉ được phép chạy khi bộ điều khiển `ctl` không bật, không ở `turn_hold`, và thỏa mãn `obs.elapsed_s <= PROBE_OPEN_S` (`15.0` s) hoặc `coach_reads_menu(notes)` khớp biểu thức chính quy `MENU_SCREEN_RE`.
+- **`o1_perception.py` (`Scene`)**: Downsamples frames to `GRID = (96, 60)` using `NEAREST` interpolation to preserve thin stroke colors; quantizes each RGB channel to $8$ levels (`>> 5`) to extract `ink()` layout masks (filtering background buckets covering at least `INK_SHARE = 0.10` of the frame and requiring at least `MIN_INK = 0.01` foreground share); computes menu overlap `ink_match(menu)` and $64$-bin color histogram `distance()`.
+- **`o1_actions.py` (`start_candidates`, `InputState`)**: Parses the game's `controls` text for start keys (`Space`, `Enter`, uppercase keys paired with `start/play/restart/continue`) and generates a top-down click sweep `START_CLICK_GRID` starting along the center column ($x \in \{50, 30, 70\}\%$, $y \in \{20, 26, \dots, 92\}\%$).
+- **`o1_agent.py` (`TwoTierAgent`) and cell 20 gating**: Captures the opening screen within `OPENING_WINDOW_S = 3.0` s using `MENU_MATCH = 0.6`, emitting start candidates every `START_EVERY = 2` steps during the first `START_PATIENCE_S = 10.0` s. Cell 20 restricts menu probes to periods when `ctl` is inactive, `turn_hold` is off, and either `obs.elapsed_s <= PROBE_OPEN_S` (`15.0` s) or `coach_reads_menu(notes)` matches `MENU_SCREEN_RE`.
 
-### 3.2. Cấu hình máy chủ SGLang và bản vá BYOD Docker
+### 3.2. SGLang Server Configuration and BYOD Docker Patch
 
-SGLang chạy trên bản fork Pennyroyal v2.5.3 (`dfranzen/pennyroyal-v253`) trong môi trường ảo CPython 3.12 riêng biệt (`/tmp/sgl-intel/venv`) tách khỏi Python 3.13 của Kaggle notebook. Để tránh biên dịch lại từ đầu, cell 9 giải nén trực tiếp bản dựng sẵn và bộ nhớ đệm nhân CUDA SM120 (`sgl-intel-prebuilt.tar*`) từ `ozertuu/gga-0-397-sglang-cache-builder`, đồng thời tải trước trọng số mô hình ở luồng nền (`threads = 8`) và làm nóng nhân ViT ở hai tỷ lệ khung hình Actor `1024x640` (16:10) và `1024x576` (16:9).
+SGLang runs on the Pennyroyal v2.5.3 fork (`dfranzen/pennyroyal-v253`) inside an isolated CPython 3.12 virtual environment (`/tmp/sgl-intel/venv`), separated from Kaggle's Python 3.13 runtime. To avoid compiling kernels from scratch, cell 9 unpacks the prebuilt runtime and SM120 CUDA cache (`sgl-intel-prebuilt.tar*`) from `ozertuu/gga-0-397-sglang-cache-builder`, preloads model weights in a background thread pool (`threads = 8`), and warms ViT kernels at two Actor aspect ratios: `1024x640` (16:10) and `1024x576` (16:9).
 
-| Tham số / Thành phần | Giá trị trong v5 | Vai trò kỹ thuật |
+| Parameter / Component | Value in v5 | Technical Role |
 |---|---|---|
-| Mô hình đích (`FLASH_MODEL_DIR`) | `intel-qwen3.8-flash-next-w4a16-autoround` | Qwen3.8-Flash-Next 125B MoE (6B hoạt động), lượng tử hóa AutoRound INT4 |
-| Mô hình nháp (`FLASH_DRAFT_DIR`) | `albucino-qwen3-8-flash-next-drafter` | MTP drafter INT4 group32 (`NEXTN`), `SPEC_STEPS = 3`, `FRSPEC = True` (`hot_tokens_64k.pt`) |
-| `CTX` / `CHUNK` / `MAX_PREFILL` | `65536` / `8192` / `16384` | Đủ dung lượng cho hội thoại Coach dài tới ~44k token |
-| `MEMFRAC` / `MAXREQ` / `CUDAGRAPH_MAXBS` | `0.94` / `2` / `2` | Dành 1 khe cho Actor, 1 khe cho Background Coach; tối ưu CUDA Graph |
-| `KVDTYPE` / `SSM_DTYPE` / `LINEAR_BACKEND` | `fp8_e4m3` / `bfloat16` / `flashinfer` | Tiết kiệm VRAM KV-cache, tăng tốc tầng Mamba/Linear Attention |
-| `MAMBA_CACHE` / `MAMBA_RADIX` / `schedule-policy` | `16` / `extra_buffer` / `lpm` | Tái sử dụng tiền tố Mamba/KV cho `CoachConvo` (`mamba-track-interval = 64`) |
-| `GDN_MTP_CACHE_MODE` / `SPEC_ACCEPT_*` | `none` / `1.0` (single & acc) | Cấu hình giải mã suy đoán bảo toàn đầu ra tham lam |
-| Phần cứng (`machine_shape`) | `NvidiaRtxPro6000` (`TORCH_CUDA_ARCH_LIST=12.0`) | Kiến trúc Blackwell SM120, mạng tắt (`enable_internet = false`) |
-| Giới hạn chờ khởi động (`SERVE_AT_S`) | `810` s (`13.5 * 60`) | Đảm bảo mở `GGAInferenceServer` trước trần cứng 15 phút |
+| Target model (`FLASH_MODEL_DIR`) | `intel-qwen3.8-flash-next-w4a16-autoround` | Qwen3.8-Flash-Next 125B MoE (6B active), AutoRound INT4 |
+| Draft model (`FLASH_DRAFT_DIR`) | `albucino-qwen3-8-flash-next-drafter` | MTP INT4 group32 drafter (`NEXTN`), `SPEC_STEPS = 3`, `FRSPEC = True` (`hot_tokens_64k.pt`) |
+| `CTX` / `CHUNK` / `MAX_PREFILL` | `65536` / `8192` / `16384` | Context capacity supporting Coach threads up to ~44k tokens |
+| `MEMFRAC` / `MAXREQ` / `CUDAGRAPH_MAXBS` | `0.94` / `2` / `2` | Reserves 1 slot for Actor and 1 slot for Background Coach with CUDA Graphs |
+| `KVDTYPE` / `SSM_DTYPE` / `LINEAR_BACKEND` | `fp8_e4m3` / `bfloat16` / `flashinfer` | Reduces KV-cache VRAM and accelerates Mamba/Linear Attention layers |
+| `MAMBA_CACHE` / `MAMBA_RADIX` / `schedule-policy` | `16` / `extra_buffer` / `lpm` | Preserves Mamba/KV prefix reuse for `CoachConvo` (`mamba-track-interval = 64`) |
+| `GDN_MTP_CACHE_MODE` / `SPEC_ACCEPT_*` | `none` / `1.0` (single & acc) | Speculative decoding settings preserving exact greedy outputs |
+| Hardware (`machine_shape`) | `NvidiaRtxPro6000` (`TORCH_CUDA_ARCH_LIST=12.0`) | Blackwell SM120 GPU, offline execution (`enable_internet = false`) |
+| Startup deadline (`SERVE_AT_S`) | `810` s (`13.5 * 60`) | Forces `GGAInferenceServer` readiness before the 15-minute hard cap |
 
-**Bản vá BYOD CUDA Docker và quy trình commit nhanh 29 giây**:
-Trong quá trình triển khai v5 (commit `d5bc718`), ảnh nền Kaggle chuẩn `gcr.io/kaggle-images/python@sha256:17b2fc7f...` được thay bằng ảnh BYOD đã kiểm chứng tương thích trình điều khiển CUDA cho RTX Pro 6000 là `gcr.io/kaggle-private-byod/python@sha256:9a6bcfda6d03b2cd9aa347ee8c1bae62043328ed0f4afe9bda014e4f8bbf9435`. Đồng thời, cờ `FULL_COMMIT = False` cho phép phiên bản commit thông thường bỏ qua bước khởi chạy SGLang và hoàn tất chỉ trong **29 giây** (trong khi lúc chấm bài thật `KAGGLE_IS_COMPETITION_RERUN=1` đặt `RERUN = True`, luôn tự động khởi chạy SGLang và chờ tối đa `SERVE_AT_S = 810` s, có cơ chế `BackendManager` tự khởi động lại tối đa 2 lần nếu máy chủ gặp sự cố).
+**BYOD CUDA Docker patch and 29-second fast commit**:
+In commit `d5bc718`, the default Kaggle base image (`gcr.io/kaggle-images/python@sha256:17b2fc7f...`) was replaced with a verified RTX Pro 6000 CUDA-compatible BYOD image (`gcr.io/kaggle-private-byod/python@sha256:9a6bcfda6d03b2cd9aa347ee8c1bae62043328ed0f4afe9bda014e4f8bbf9435`). Setting `FULL_COMMIT = False` lets standard commits skip SGLang initialization and finish in **29 seconds**, while competition reruns (`KAGGLE_IS_COMPETITION_RERUN=1`) set `RERUN = True`, unconditionally launching SGLang up to `SERVE_AT_S = 810` s with `BackendManager` supporting up to $2$ automatic restarts on server failure.
 
-### 3.3. Tham số Actor, Stateful 64k Coach và Turn Mode v2
+### 3.3. Actor, Stateful 64k Coach, and Turn Mode v2 Parameters
 
-| Phân hệ | Hằng số mã nguồn | Giá trị | Ghi chú triển khai |
+| Subsystem | Source Constant | Value | Implementation Notes |
 |---|---|---|---|
-| **Actor** | `ACT_SECONDS` / `ACT_MAX_TOKENS` | `0.25` s / `64` | Tăng từ `56` lên `64` token; dừng ở `\n`, `temperature = 0.0`, `enable_thinking = False`, timeout `15` s |
-| **Actor** | `COMMIT_MAX_S` / `TRAIL_HOLD_MS` / `MAX_PROGRAM_MS` | `1.8` s / `1600` ms / `5000` ms | Tăng trần commit từ `1.5` s lên `1.8` s; `hold` mở ở cuối không tính vào `committed_ms` |
-| **Actor** | `IMG_SIDE` / `UPSCALE_TO` / `GRID_OVERLAY` | `1024` px / `448` px / `True` | Cắt vùng chơi (`CROP_TOL = 20`, `CROP_MIN_CUT = 0.15`, `CROP_MIN_SIDE = 0.2`, `CROP_MARGIN = 0.03`), phóng tối đa $3\times$ bằng `NEAREST`, vẽ lưới 0..999 cache sẵn |
-| **Actor** | `FROZEN_EPS` / `BIG_CHANGE` / `UNSTICK_AFTER` | `0.004` / `0.22` / `6` | Chuyển sang `repeat` (`_last_good`) khi lỗi parse và `frozen < 3`; phát 10 probe `UNSTICK` khi kẹt menu hoặc `frozen >= 60` |
-| **Coach** | `PLAN_EVERY_S` / `PLAN_MIN_GAP_S` / `CTL_PLAN_EVERY_S` | `12.0` s / `6.0` s / `6.0` s | Rút `PLAN_EVERY_S` từ `15.0` s xuống `12.0` s; gọi sớm hơn khi `frozen >= 3`, `delta > 0.22`, hoặc `_looping()` |
-| **Coach** | `COACH_THINK` / `PLAN_MAX_TOKENS` / `COACH_STALE_S` | `2000` / `1000` / `75.0` s | `temperature = 0.6`, `top_p = 0.95`, `top_k = 20`, `preserve_thinking = True`, timeout `150` s; có nhánh fallback non-thinking (timeout `60` s) |
-| **CoachConvo** | `CONVO_TRIM_AT` / `CONVO_KEEP_PAIRS` | `44000` tok / `3` cặp | Giữ nguyên tiền tố giữa các lần cắt; khi cắt, xóa ảnh ở `kept[:-2]` và ghép đầu `brief` + `journal` (`JOURNAL_N = 8`, tối đa `4000` ký tự) |
-| **Coach Visual** | `_plan_images` / `DIFF_EPS` / `DIFF_MIN_SHARE` | `-8s, -3s, NOW` / `24` / `0.0005` | Lượt đầu 3 ảnh, các lượt sau `imgs[-2:]`, kèm khung `big_before` trước khi chuyển cảnh và ảnh `CHANGES` |
-| **Turn Mode v2** | `TURN_SETTLE_S` / `TURN_SETTLE_MAX_S` | `0.8` s / `3.0` s | Chỉ kích hoạt khi `MODE: turns` có thao tác chuột (`click/clicks/drag/hold+buttons`) và `ctl` tắt; chờ 3 tick tĩnh hoặc tối đa `3.0` s thêm |
-| **Turn Mode v2** | `TURN_QUIET_S` / `TURN_LIVE_EPS` | `3.0` s / `0.008` | Cảnh báo Coach nếu màn hình tự chuyển động $>0.8\%$ sau `3.0` s tĩnh; hủy giữ lượt nếu quá `COACH_STALE_S + 15.0 = 90.0` s |
+| **Actor** | `ACT_SECONDS` / `ACT_MAX_TOKENS` | `0.25` s / `64` | Increased from `56` to `64` tokens; stop on `\n`, `temperature = 0.0`, `enable_thinking = False`, `15` s timeout |
+| **Actor** | `COMMIT_MAX_S` / `TRAIL_HOLD_MS` / `MAX_PROGRAM_MS` | `1.8` s / `1600` ms / `5000` ms | Raised commit cap from `1.5` s to `1.8` s; trailing open `hold` excluded from `committed_ms` |
+| **Actor** | `IMG_SIDE` / `UPSCALE_TO` / `GRID_OVERLAY` | `1024` px / `448` px / `True` | Game-area crop (`CROP_TOL = 20`, `CROP_MIN_CUT = 0.15`, `CROP_MIN_SIDE = 0.2`, `CROP_MARGIN = 0.03`), up to $3\times$ `NEAREST` upscale, cached 0 to 999 grid |
+| **Actor** | `FROZEN_EPS` / `BIG_CHANGE` / `UNSTICK_AFTER` | `0.004` / `0.22` / `6` | Falls back to `repeat` (`_last_good`) on parse error when `frozen < 3`; interleaves 10 `UNSTICK` probes on menu stall or `frozen >= 60` |
+| **Coach** | `PLAN_EVERY_S` / `PLAN_MIN_GAP_S` / `CTL_PLAN_EVERY_S` | `12.0` s / `6.0` s / `6.0` s | Tightened `PLAN_EVERY_S` from `15.0` s to `12.0` s; triggers early on `frozen >= 3`, `delta > 0.22`, or `_looping()` |
+| **Coach** | `COACH_THINK` / `PLAN_MAX_TOKENS` / `COACH_STALE_S` | `2000` / `1000` / `75.0` s | `temperature = 0.6`, `top_p = 0.95`, `top_k = 20`, `preserve_thinking = True`, `150` s timeout; non-thinking fallback (`60` s timeout) |
+| **CoachConvo** | `CONVO_TRIM_AT` / `CONVO_KEEP_PAIRS` | `44000` tok / `3` pairs | Keeps prefix intact between trims; on trim, drops images from `kept[:-2]` and prepends `brief` + `journal` (`JOURNAL_N = 8`, up to `4000` chars) |
+| **Coach Visual** | `_plan_images` / `DIFF_EPS` / `DIFF_MIN_SHARE` | `-8s, -3s, NOW` / `24` / `0.0005` | 3 frames on turn 1, `imgs[-2:]` thereafter, plus pre-cut `big_before` frame and `CHANGES` diff image |
+| **Turn Mode v2** | `TURN_SETTLE_S` / `TURN_SETTLE_MAX_S` | `0.8` s / `3.0` s | Activates only when `MODE: turns` uses mouse actions (`click/clicks/drag/hold+buttons`) and `ctl` is off; waits for 3 still ticks or `3.0` s extra |
+| **Turn Mode v2** | `TURN_QUIET_S` / `TURN_LIVE_EPS` | `3.0` s / `0.008` | Warns Coach if screen changes by more than $0.8\%$ after `3.0` s idle; releases turn hold after `COACH_STALE_S + 15.0 = 90.0` s |
 
-Một điểm bảo vệ quan trọng của Turn Mode v2 là biến `coach_reply_can_act`: nếu một biến đổi lớn `delta > BIG_CHANGE` xảy ra trong lúc yêu cầu Coach đang chạy nền, cờ này chuyển về `False` khiến phản hồi Coach đến muộn chỉ được cập nhật vào `notes`/`journal` mà không kích hoạt `ctl` hay `turn_hold` trên cảnh mới.
+A key guard in Turn Mode v2 is `coach_reply_can_act`: if a major scene change (`delta > BIG_CHANGE`) occurs while a background Coach call is in flight, this flag flips to `False` so the late reply only updates `notes` and `journal` without activating `ctl` or `turn_hold` on the new scene.
 
-### 3.4. Bộ điều khiển vòng kín AutoPILOT (`CtlState`, `ctl_trial`, hộp cát thực thi)
+### 3.4. AutoPILOT Closed-Loop Controller (`CtlState`, `ctl_trial`, Sandbox)
 
-Khi Coach trả về khối mã `def control(s):` trong trường `CODE:`, hệ thống biên dịch qua `ctl_compile()` và kiểm thử khô bằng `ctl_trial()` trên `ctl_samples` (3 khung hình `ctl_view` gần nhất) trước khi bật thật. Mọi lệnh không thể phân tích bởi `parse_program` hoặc phát sinh ngoại lệ trong lúc chạy thử đều bị từ chối và phản hồi nguyên nhân cho Coach qua `self.ctl_note`.
+When the Coach emits a `def control(s):` block inside `CODE:`, the system compiles it via `ctl_compile()` and dry-runs it with `ctl_trial()` over `ctl_samples` (the 3 most recent `ctl_view` frames) before live activation. Any command rejected by `parse_program` or raising a runtime exception during dry-run is blocked, and the diagnostic reason is reported back to the Coach through `self.ctl_note`.
 
-| Nhóm cấu hình | Hằng số mã nguồn | Giá trị | Ý nghĩa kiểm soát |
+| Config Group | Source Constant | Value | Control Behavior |
 |---|---|---|---|
-| **Biểu diễn ảnh** | `CTL_SIDE` / `CTL_CELL` / `CTL_TOL` | `256` px / `4` px / `30` | Gộp block giữ pixel khác màu nền nhất; nối thành phần liên thông 8 hướng theo ô $4 \times 4$ px |
-| **Theo dõi & Người chơi** | `CTL_STATIC_S` / `CTL_TRACK_R` / `CTL_SHIFT_MIN` | `5.0` s / `120` / `0.12` | Gắn cờ `blob.static` (khi $\ge 90\%$ pixel tĩnh 5 s); bán kính khớp track 120 đơn vị lưới; ngưỡng đỉnh cuộn cảnh |
-| **Xác nhận `s.me()`** | `CTL_ME_N` / `CTL_ME_EV` / `CTL_ME_R` | `10` / `3` / `0.75` | Tối thiểu 10 quan sát rõ ràng, 3 lần đổi phím, tương quan $r \ge 0.75$, `gain >= 2.0`, ít nhất 2 đáp ứng độc lập |
-| **Hộp cát & An toàn** | `CTL_SRC_MAX` / `CTL_MAX_LINES` / `CTL_SLOW_S` | `3000` ký tự / `20000` dòng / `0.12` s | Cấm `Import`, `While`, `ClassDef`, `With`, thuộc tính `_`, lời gọi nguy hiểm; giới hạn dòng bằng `sys.settrace` |
-| **Vòng đời chạy** | `CTL_MAX_S` / `CTL_MAX_ERR` / `CTL_STILL` | `75.0` s / `3` lỗi / `8` tick | Dừng khi quá 75 s không gia hạn, 3 lỗi liên tiếp, 8 tick liên tục có $< 4$ pixel đổi (`CTL_STILL_PX = 4`), chuyển cảnh, bị từ chối hoặc trả về `DONE` |
-| **Gửi lệnh & Truy vết** | `CTL_RESEND_S` / `CTL_TRACE` | `1.0` s / `50` lần gọi | Gửi lại `hold` mở sau 1 s; bảo vệ lệnh định thời lặp khi `el + 0.20 < commit_until - 0.05`; tóm tắt kết quả `s.find`/`s.moving`/`s.me` cho Coach |
+| **Image View** | `CTL_SIDE` / `CTL_CELL` / `CTL_TOL` | `256` px / `4` px / `30` | Block downsampling keeps pixel farthest from dominant background; 8-connected components over $4 \times 4$ px cells |
+| **Tracking & Motion** | `CTL_STATIC_S` / `CTL_TRACK_R` / `CTL_SHIFT_MIN` | `5.0` s / `120` / `0.12` | Marks `blob.static` ($\ge 90\%$ pixels static for 5 s); track association radius 120 grid units; phase-correlation peak floor |
+| **Player ID `s.me()`** | `CTL_ME_N` / `CTL_ME_EV` / `CTL_ME_R` | `10` / `3` / `0.75` | Requires 10 unambiguous frames, 3 key changes, Pearson $r \ge 0.75$, `gain >= 2.0`, and at least 2 independent responses |
+| **Sandbox & Safety** | `CTL_SRC_MAX` / `CTL_MAX_LINES` / `CTL_SLOW_S` | `3000` chars / `20000` lines / `0.12` s | Forbids `Import`, `While`, `ClassDef`, `With`, underscore attributes, and unsafe calls; line budget enforced via `sys.settrace` |
+| **Lifecycle Guards** | `CTL_MAX_S` / `CTL_MAX_ERR` / `CTL_STILL` | `75.0` s / `3` errors / `8` ticks | Stops after 75 s without renewal, 3 consecutive errors, 8 consecutive ticks with fewer than `CTL_STILL_PX = 4` changed pixels (max RGB diff above `CTL_TOL`), scene change, refusal, or `DONE` |
+| **Dispatch & Trace** | `CTL_RESEND_S` / `CTL_TRACE` | `1.0` s / `50` calls | Resends open `hold` every 1.0 s; protects timed commands while `el + 0.20 < commit_until - 0.05`; summarizes `s.find`/`s.moving`/`s.me` queries for Coach |
 
-## 4. Kết quả thực nghiệm và phân tích giới hạn
+## 4. Experimental Results and Limitations
 
-### 4.1. So sánh thực nghiệm với các phiên bản trước
+### 4.1. Cross-Version Experimental Comparison
 
-Dữ liệu thực nghiệm ghi nhận trong [README.md](../../README.md) của kho dự án:
+Scores and runtime records taken from the repository root [README.md](../../README.md):
 
-| Phiên bản | Kiến trúc cốt lõi | Bộ giải mẫu | Trạng thái / Khởi động | Public LB |
+| Version | Core Architecture | Sample Solvers | Status / Startup | Public LB |
 |---|---|---|---|---|
-| v1 (`basic-baseline`) | Gemma 4 31B cơ sở | 0 | 47s startup | `0.075` |
+| v1 (`basic-baseline`) | Baseline Gemma 4 31B | 0 | 47s startup | `0.075` |
 | v2 (`drex-v2`) | Drex Max + control prior + stuck-escape | 0 | 3m39s startup | `0.083` |
 | v3 (`v3-gemma4-actor-coach`) | Gemma 4 31B + crop + multi-frame + coach | 0 | 62s startup | `0.113` |
-| v4 (`v3-sglang-actor-coach`) | Qwen3.8-Flash-Next SGLang (không có bộ giải) | 0 | 691s startup | `0.036` |
+| v4 (`v3-sglang-actor-coach`) | Qwen3.8-Flash-Next SGLang (no solvers) | 0 | 691s startup | `0.036` |
 | **v5 (`v5-pure-ozertuu`)** | **Pure Generalist Qwen3.8 (Stateful Coach + AutoPILOT + Turn v2)** | **0** | **29s commit (BYOD CUDA)** | **`0.189`** |
 | v6 (`v6-hybrid-looks-lab`) | Hybrid B20+ (`Looks` + `Lab`, `MAXREQ=4`) | 4 | 363s smoke OK | `0.389` |
 | v6.1 (`v6-hybrid-looks-lab`) | v6 + pending-press + turn-scene guard | 4 | 29s commit, 8/8 tests | `0.410` |
 
-Bước nhảy từ **`0.036` (v4) lên `0.189` (v5)** tương ứng mức cải thiện **+5.25 lần** trên cùng mô hình Qwen3.8-Flash-Next và cùng điều kiện không có bộ giải mẫu, đồng thời vượt xa cả ba mốc Gemma/Drex tổng quát trước đó (v1 `0.075`, v2 `0.083`, v3 `0.113`). Bốn nguyên nhân trực tiếp tạo ra bước nhảy này đã được xác nhận trong cấu trúc mã nguồn:
+Moving from **`0.036` (v4) to `0.189` (v5)** represents a **5.25x** improvement on the exact same Qwen3.8-Flash-Next model with zero sample solvers, while outperforming all three earlier Gemma/Drex generalist baselines (v1 `0.075`, v2 `0.083`, v3 `0.113`). Four direct codebase changes account for this gain:
 
-1. **Khắc phục lệch pha phản hồi và cho phép chuỗi lệnh hoàn tất**: Sửa lỗi off-by-one (`run_entry`/`next_entry`) giúp Coach và Actor đọc đúng hiệu ứng hành động, còn cửa sổ commit chặn việc ghi đè sớm các chuỗi thao tác di chuyển và tương tác.
-2. **Tách chế độ chơi theo bản chất động học của trò chơi**: AutoPILOT $5\text{ Hz}$ giải phóng các trò chơi phản xạ khỏi độ trễ $\sim 0.45\text{ s}$ của VLM; Turn Mode v2 với bộ lọc chuột giữ cho trò chơi giải đố theo lượt không bị phá trạng thái trong khi vẫn không làm chậm các trò chơi bàn phím nhanh như 2048.
-3. **Coach có trạng thái 64k với ảnh sai phân `CHANGES` và bộ nhớ `CoachConvo`**: Tái sử dụng tiền tố trên SGLang giúp Coach duy trì bối cảnh liên tục trong suốt 10 phút chơi thay vì suy luận rời rạc từng khung hình.
-4. **Hạ tầng khởi động tin cậy**: Prebuilt SM120 cache kết hợp ảnh BYOD CUDA rút rủi ro treo khởi động vốn làm suy giảm nghiêm trọng hiệu suất ở v4 (`691s startup`).
+1. **Correct input attribution and uninterrupted multi-step sequences**: Fixing the off-by-one lag via `run_entry`/`next_entry` gives both Coach and Actor accurate action feedback, while the dynamic commit window stops premature overwrites of movement and interaction sequences.
+2. **Mode separation matched to game dynamics**: AutoPILOT at $5\,\mathrm{Hz}$ frees reflex-heavy games from $\sim 0.45\,\mathrm{s}$ VLM latency, while mouse-gated Turn Mode v2 protects turn-based puzzles from accidental clicks without slowing keyboard-driven games such as 2048.
+3. **Stateful 64k Coach with `CHANGES` diff maps and `CoachConvo` prefix caching**: Reusing Mamba and KV prefixes on SGLang lets the Coach maintain continuous game memory across 10-minute episodes instead of re-deriving context per frame.
+4. **Reliable startup infrastructure**: Combining the prebuilt SM120 cache with the verified BYOD CUDA image removes the startup fragility that degraded v4 (`691s` startup).
 
-### 4.2. Phân tích các điểm nghẽn còn tồn tại ở v5
+### 4.2. Remaining Bottlenecks in v5
 
-Dù đạt mức tăng trưởng mạnh ở vai trò Pure Generalist, phân tích trực tiếp mã nguồn v5 chỉ ra bốn giới hạn kỹ thuật rõ ràng (cũng là cơ sở thiết kế các phiên bản v6/v6.1 và v7.0 sau này):
+Code inspection of v5 identifies four concrete limitations that motivated the subsequent v6, v6.1, and v7.0 iterations:
 
-1. **Giới hạn thị giác của `s.me()` và `s.find()` đơn sắc trong AutoPILOT**:
-   - `CtlTracker.me_track()` chỉ nhận diện người chơi khi có tương quan tuyến tính giữa 4 hướng phím `_DIRS` và độ dịch chuyển trên màn hình sau khi trừ `ctl_scene_shift`. Do đó, `s.me()` bị mù (`None`) trong mọi trò chơi điều khiển bằng chuột, trò chơi lái xe xoay góc theo mũi xe, hoặc trò chơi cuộn cảnh có camera bám nhân vật (`self.follow == True`). Ngay cả khi hợp lệ, việc đòi hỏi `CTL_ME_N = 10` mẫu và `CTL_ME_EV = 3` lần đổi phím tạo ra độ trễ khởi động định danh đáng kể.
-   - `s.find((r, g, b), tol)` tách đối tượng theo ngưỡng hình lập phương đơn sắc trong không gian RGB, dễ gãy vỡ trước sprite đa sắc, hiệu ứng đổ bóng, ánh sáng nền biến thiên hoặc đối tượng trùng màu địa hình. Ngoài ra, `ctl_view()` gộp pixel theo khoảng cách tới một màu nền trội duy nhất, kém ổn định khi nền game có nhiều lớp kết cấu phức tạp.
-2. **Ba tham số nhịp (`PLAN_EVERY_S = 12.0`, `ACT_MAX_TOKENS = 64`, `COMMIT_MAX_S = 1.8`) chưa qua kiểm thử tách biến**:
-   - Rút chu kỳ Coach từ `15.0` s xuống `12.0` s tăng tần suất suy luận $2000$ token, làm tăng tranh chấp khe `MAXREQ = 2` với Actor và đẩy hội thoại chạm ngưỡng cắt `CONVO_TRIM_AT = 44000` sớm hơn (mất toàn bộ prefix cache trước điểm cắt).
-   - Kéo dài `COMMIT_MAX_S` từ `1.5` s lên `1.8` s làm tăng độ trễ phản ứng trong các trò chơi hành động nhanh vì cửa sổ commit chỉ ngắt sớm khi `delta > 0.22`, trong khi đạn hoặc chướng ngại vật nhỏ không bao giờ gây sai khác $22\%$ diện tích khung hình.
-   - Tăng `ACT_MAX_TOKENS` lên `64` cho phép Actor phát sinh chuỗi dài không cần thiết khi một lệnh ngắn $15$ đến $25$ token đã đủ.
-3. **Không có bộ giải cho 4 trò chơi mẫu trên Public LB**:
-   - Loại bỏ 4 bộ giải cứng giúp đo sạch năng lực tổng quát nhưng khiến Public LB thấp hơn tối đa khoảng $0.18$ đến $0.25$ điểm so với các kiến trúc lai (như v6 `0.389` và v6.1 `0.410`) vốn tận dụng solver trên 4 trò chơi mẫu công khai. Cần lưu ý đây chỉ là chênh lệch trên thước đo Public LB và không phản ánh ưu thế của bộ giải mẫu trên Private LB.
-4. **Thiếu một số cơ chế bảo vệ biên khi chạy thực tế**:
-   - Ở `Controller`, việc chuyển tiếp giữa các lệnh bấm rời (tap/click) chưa có lớp bảo vệ phím đang chờ (`pending-press`), và ở Turn Mode v2 chưa có lớp bảo vệ khi màn hình chuyển cảnh trong lúc đang chờ lượt (`turn-scene guard`). Những giới hạn này chỉ bắt đầu được xử lý từ phiên bản v6.1 trở đi.
+1. **Visual blind spots in `s.me()` and single-color `s.find()` within AutoPILOT**:
+   - `CtlTracker.me_track()` detects the player only through linear correlation between the $4$ cardinal key directions (`_DIRS`) and scroll-subtracted screen displacement. Consequently, `s.me()` returns `None` in mouse-controlled games, rotational vehicle games, and camera-locked scrolling games (`self.follow == True`). Even when valid, requiring `CTL_ME_N = 10` frames and `CTL_ME_EV = 3` key transitions introduces noticeable identification warm-up delay.
+   - `s.find((r, g, b), tol)` segments objects by an axis-aligned RGB cube around a single target color, which fails on multi-colored sprites, shaded lighting, or terrain matching the sprite hue. Likewise, `ctl_view()` preserves pixels farthest from one dominant background color, degrading on richly textured multi-layer backgrounds.
+2. **Unablated cadence parameters (`PLAN_EVERY_S = 12.0`, `ACT_MAX_TOKENS = 64`, `COMMIT_MAX_S = 1.8`)**:
+   - Shortening Coach refresh from `15.0` s to `12.0` s fires $2000$-token thinking passes more often, increasing contention on `MAXREQ = 2` against the Actor and hitting the `CONVO_TRIM_AT = 44000` reset threshold sooner (discarding prefix cache before the cut).
+   - Raising `COMMIT_MAX_S` from `1.5` s to `1.8` s adds reaction lag in fast action games because early commit cancellation only triggers at `delta > 0.22`, whereas small projectiles or obstacles rarely alter $22\%$ of the frame.
+   - Raising `ACT_MAX_TOKENS` to `64` permits needlessly long Actor outputs when a $15$ to $25$ token command suffices.
+3. **Zero sample solvers on Public LB**:
+   - Removing all $4$ hardcoded sample solvers yields an unconfounded generalist metric, but leaves Public LB roughly $0.18$ to $0.25$ points below hybrid systems (such as v6 `0.389` and v6.1 `0.410`) that exploit sample solvers on the $4$ public sample games. This gap applies strictly to Public LB and confers no sample-solver advantage on Private LB.
+4. **Missing runtime edge guards**:
+   - `Controller` lacks `pending-press` protection across consecutive tap/click transitions, and Turn Mode v2 lacks a `turn-scene guard` for scene transitions occurring while waiting for a turn. Both gaps were deferred and addressed starting in v6.1.

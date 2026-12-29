@@ -1,38 +1,40 @@
-# Phiên bản v6 và v6.1: Hybrid B20+ (Solvers, Looks, LabWorker và Bảo vệ Đồng bộ)
+# Versions v6 and v6.1: Hybrid B20+ (Solvers, Looks, LabWorker, and Synchronization Guards)
 
-Tài liệu kỹ thuật cho hệ thống tác tử chơi game tổng quát **v6 (`0.389` Public LB)** và bản tinh chỉnh **v6.1 (`0.410` Public LB)** trong cuộc thi Kaggle Generalist Gaming Agent (GGA, giao thức `gga.protocol` v1.3). Hệ thống kế thừa nền tảng Qwen3.8-Flash-Next phục vụ qua SGLang trên GPU NVIDIA RTX Pro 6000 (96 GB VRAM, kiến trúc Blackwell SM120, ngoại tuyến hoàn toàn) và kết hợp kiến trúc lai bốn tầng: bộ giải pixel cho bốn trò chơi mẫu (`USE_SOLVERS = True`), bảy bản vá lõi từ dòng B2, bộ theo dõi đối tượng theo ngoại hình `Looks`, luồng kiểm thử mô phỏng `LabWorker`, cùng các cơ chế bảo vệ đồng bộ trạng thái giữa Actor, Coach và Controller.
+Technical documentation for the generalist gaming agent **v6 (`0.389` Public LB)** and its refinement **v6.1 (`0.410` Public LB)** in the Kaggle Generalist Gaming Agent (GGA) competition (`gga.protocol` v1.3). The system builds on Qwen3.8-Flash-Next served via SGLang on an NVIDIA RTX Pro 6000 GPU (96 GB VRAM, Blackwell SM120, fully offline) using a four-layer hybrid architecture: pixel solvers for the four public sample games (`USE_SOLVERS = True`), seven core fixes from the B2 lineage, the `Looks` appearance-based object tracker, the asynchronous `LabWorker` replay thread, and synchronization guards coordinating Actor, Coach, and Controller.
 
-## 1. Đặt vấn đề và tiến hóa từ v5 lên v6 / v6.1
+## 1. Problem Formulation and Evolution from v5 to v6 / v6.1
 
-### 1.1. Phân rã điểm Public LB và bài toán phương sai
+### 1.1. Public LB Decomposition and Run-to-Run Variance
 
-Bảng xếp hạng công khai của GGA đánh giá tác tử trên $16$ trò chơi trong một lần chạy kéo dài tối đa $9$ giờ ($10$ phút mỗi trò chơi), gồm $4$ trò chơi mẫu công khai (`asteroid_capitalist`, `blarglike`, `cavebots`, `off_line`) và $12$ trò chơi ẩn:
+The GGA public leaderboard evaluates an agent across $16$ games in a single run of up to $9$ hours ($10$ minutes per game), consisting of $4$ public sample games (`asteroid_capitalist`, `blarglike`, `cavebots`, `off_line`) and $12$ hidden games:
 
-$$\text{LB}_{\text{pub}} = \frac{4}{16}\bar{s}_{\text{sample}} + \frac{12}{16}\bar{s}_{\text{hidden}}$$
+$$
+\mathrm{LB}_{\mathrm{pub}} = \frac{4}{16}\bar{s}_{\mathrm{sample}} + \frac{12}{16}\bar{s}_{\mathrm{hidden}}
+$$
 
-Trong khi đó, Private LB đánh giá trên $16$ trò chơi ẩn hoàn toàn khác ($\frac{0}{16}$ trò chơi mẫu). Ở phiên bản `v5` (`notebooks/v5-pure-ozertuu/`, Pure Generalist không dùng bộ giải mẫu), tác tử chỉ đạt `0.189` Public LB. Đồng thời, thống kê thực nghiệm của cộng đồng (`goodpjw2008`, $68$ lượt nộp trên $19$ biến thể nhỏ của nhánh `ozertuu v21` có bộ giải mẫu) cho thấy điểm trung bình chỉ đạt $\mu = 0.362$ với độ lệch chuẩn thực nghiệm $\sigma \approx 0.020$ (giá trị đo $0.019$, khoảng $80\%$ rơi vào $[0.341, 0.384]$, $p = 0.64$). Điều này chứng tỏ hai hệ quả quan trọng:
+By contrast, the Private LB evaluates $16$ completely unseen hidden games ($0/16$ sample games). Version `v5` (`notebooks/v5-pure-ozertuu/`, Pure Generalist without sample solvers) scored `0.189` Public LB. Empirical community data (`goodpjw2008`, $68$ submissions across $19$ minor variants of the `ozertuu v21` branch with sample solvers) shows a mean score of $\mu = 0.362$ with an empirical standard deviation of $\sigma \approx 0.020$ (measured $0.019$, roughly $80\%$ falling in $[0.341, 0.384]$, $p = 0.64$). Two consequences follow:
 
-1. Chỉ gắn lại $4$ bộ giải mẫu lên nền `v5` sẽ tạo sàn xấp xỉ $0.24$ đến $0.25$ từ phần $\frac{4}{16}\bar{s}_{\text{sample}}$ và kỳ vọng tổng quanh $0.365$, chưa đủ để vượt ngưỡng $0.40$ một cách có cơ sở.
-2. Để nâng thực chất $\bar{s}_{\text{hidden}}$ (quyết định cả Public LB lẫn Private LB), cần giải quyết trực tiếp bốn nút thắt cấu trúc của kiến trúc Actor / Coach / Controller trên trò chơi ẩn.
+1. Reattaching the $4$ sample solvers to the `v5` base only yields a floor around $0.24$ to $0.25$ from $\frac{4}{16}\bar{s}_{\mathrm{sample}}$ and an expected total near $0.365$, which is insufficient to clear $0.40$ on merit.
+2. Raising $\bar{s}_{\mathrm{hidden}}$ (which governs both Public LB and Private LB) requires addressing four structural bottlenecks in the Actor, Coach, and Controller loop on hidden games.
 
-### 1.2. Các nút thắt cấu trúc và hướng nâng cấp của v6 và v6.1
+### 1.2. Structural Bottlenecks and Upgrades in v6 and v6.1
 
-- **Controller 5 Hz bị "mù" đối tượng**: Trên trò chơi thực tế, phép dò chuyển động tương quan phím `s.me()` thường thất bại và phép lọc màu đơn sắc `s.find()` dễ dính nền. Phiên bản `v6` tích hợp bộ theo dõi ngoại hình `Looks` (`OURS_LOOKS = True`), biến các hộp biên `OBJECTS:` do Coach chỉ định thành mô hình biểu đồ màu phân biệt kết hợp so khớp mẫu đa hướng (`s.see` và `s.all`).
-- **Controller viết mù từ một ảnh đơn lẻ gây lãng phí thời gian chơi**: Coach sinh mã Python `control(s)` mà không chạy thử, dễ phát sinh lỗi thực thi hoặc truy vấn rỗng. Phiên bản `v6` mở luồng suy luận bất đồng bộ thứ ba `LabWorker` (`LAB_ON = True`, SGLang `MAXREQ = 4`, `MAMBA_CACHE = 32`) nối với tiến trình phụ cô lập `lab_worker.py` để phân tích và chạy phát lại trên bản ghi $30$ giây gần nhất khi điểm bị chững ít nhất $25.0$ giây.
-- **Xung đột đồng bộ và lỗi biên trong đa luồng**: Khi Actor, Coach và Lab cùng vận hành bất đồng bộ, phát sinh bốn lỗi thực tế: (i) Coach hồi đáp trễ ghi đè hoặc tắt mất controller vừa được Lab kiểm chứng; (ii) vòng lặp Lab kích hoạt liên tục trên trò chơi không đọc được điểm số (`SCORE: ?`); (iii) cú nhấp chuột trễ của Coach trong chế độ theo lượt (`MODE: turns`) hủy ngược thao tác bật/tắt ô vừa được Actor thực hiện (`Turn-Race`); và (iv) vòng lặp `A-B-A-B` trên màn hình đóng băng hoặc ghi chú menu cũ còn sót lại sau khi đã vào màn chơi. `v6` xử lý toàn bộ bằng khóa sở hữu `LAB_PROTECT_S = 12.0`, thời gian chờ thích ứng, `OURS_SAFE_CTL_SWAP`, `OURS_TURN_RACE` và `OURS_MENU_RECOVERY`.
-- **Tinh chỉnh vi mô ở `v6.1`**: Sau khi `v6` đạt `0.389` trên Public LB, `v6.1` khắc phục thêm bốn điểm rơi hiệu năng đo được trong chuỗi hành động: (i) controller 5 Hz tự hủy lệnh nhấn phím/chuột trong chuỗi `sequence` chưa kịp kích hoạt (`OURS_CTL_PENDING_PRESS`); (ii) hàng đợi `turn_ops` còn tồn đọng bấm nhầm sang màn hình mới sau `BIG_CHANGE` (`OURS_TURN_SCENE_GUARD`); (iii) `Lab._round` lùi lịch sử hội thoại khi có ngoại lệ hoặc hủy epoch thay vì cắt cụt phản hồi vòng hợp lệ; và (iv) rút ngắn `TURN_SETTLE_MAX_S` từ $3.0$ giây xuống $2.5$ giây để tăng nhịp chơi theo lượt.
+- **Object-blind 5 Hz controller**: On real games, key-correlated motion detection (`s.me()`) frequently fails and single-color filtering (`s.find()`) latches onto background textures. Version `v6` integrates the `Looks` appearance tracker (`OURS_LOOKS = True`), converting Coach `OBJECTS:` bounding boxes into discriminative 3D color histograms combined with multi-orientation template matching (`s.see` and `s.all`).
+- **Blind single-frame controller generation**: Coach writes Python `control(s)` functions without execution feedback, producing runtime errors or empty object queries. Version `v6` adds a third asynchronous inference stream, `LabWorker` (`LAB_ON = True`, SGLang `MAXREQ = 4`, `MAMBA_CACHE = 32`), backed by an isolated `lab_worker.py` subprocess that analyzes and replays candidate controllers over the most recent $30$ s recording whenever score stalls for at least $25.0$ s.
+- **Multi-thread synchronization races and edge failures**: Running Actor, Coach, and Lab asynchronously introduces four failure modes: (i) a delayed Coach reply overwrites or disables a Lab-verified controller; (ii) Lab triggers repeatedly on games where score cannot be parsed (`SCORE: ?`); (iii) a delayed Coach click in `MODE: turns` toggles off a tile that Fast Actor already clicked (`Turn-Race`); and (iv) `A-B-A-B` alternating loops on frozen screens or stale menu notes persisting after entering gameplay. Version `v6` resolves these with ownership protection (`LAB_PROTECT_S = 12.0`), adaptive Lab cooldowns, `OURS_SAFE_CTL_SWAP`, `OURS_TURN_RACE`, and `OURS_MENU_RECOVERY`.
+- **Targeted micro-fixes in `v6.1`**: After `v6` reached `0.389` Public LB, `v6.1` fixed four remaining action-pipeline defects: (i) the 5 Hz controller cancelling its own scheduled key or button presses inside a running `sequence` (`OURS_CTL_PENDING_PRESS`); (ii) queued `turn_ops` clicking stale coordinates onto a newly transitioned screen after `BIG_CHANGE` (`OURS_TURN_SCENE_GUARD`); (iii) `Lab._round` rolling back conversation history only on exception or epoch cancellation rather than truncating valid replay feedback; and (iv) tightening `TURN_SETTLE_MAX_S` from $3.0$ s to $2.5$ s for faster turn-based cadence.
 
-## 2. Mô hình hóa toán học và kiến trúc hệ thống
+## 2. Mathematical Formulation and System Architecture
 
-### 2.1. Kiến trúc tổng thể và luồng điều khiển
+### 2.1. Overall Architecture and Control Flow
 
 ```mermaid
 flowchart LR
-    OBS["Observation (20 FPS, grid 200ms)"] --> DISP["Dispatch (USE_SOLVERS)"]
-    DISP -->|"4 game mau"| SOLV["Pixel Solvers (4 bo giai)"]
-    DISP -->|"Game an"| START["StartStepAgent (OURS_START_CAP)"]
-    START -->|"Man hinh cho"| PROBE["Menu Probe"]
-    START -->|"Vao game"| V6["QwenAgent v6 / v6.1"]
+    OBS["Observation (20 FPS, 200ms grid)"] --> DISP["Dispatch (USE_SOLVERS)"]
+    DISP -->|"4 sample games"| SOLV["Pixel Solvers (4 scripts)"]
+    DISP -->|"Hidden games"| START["StartStepAgent (OURS_START_CAP)"]
+    START -->|"Title screen"| PROBE["Menu Probe"]
+    START -->|"In game"| V6["QwenAgent v6 / v6.1"]
     V6 --> CTL["Controller 5 Hz (Looks + Pending-Press)"]
     V6 --> TURN["Turn Mode (Turn-Race + Scene Guard)"]
     V6 --> ACT["Fast Actor (Slot 1, 0.25s)"]
@@ -42,138 +44,170 @@ flowchart LR
     LAB -->|"Replay OK + LAB_PROTECT_S=12s"| CTL
 ```
 
-### 2.2. Mô hình hóa bộ theo dõi ngoại hình `Looks` (`s.see` và `s.all`)
+### 2.2. `Looks` Appearance Tracker (`s.see` and `s.all`)
 
-Khung hình trò chơi sau khi cắt vùng hoạt động (`fbox`) được thu nhỏ sao cho cạnh lớn nhất không vượt quá $\text{LOOK\_SIDE} = 400$ pixel bằng phép lấy trung bình hộp (`BOX`). Khi Coach hoặc Lab cung cấp hộp biên chuẩn hóa $(x, y, w, h)$ trên lưới $[0, 999]$, `Look` quy đổi sang tọa độ pixel $(x_0, y_0, W_b, H_b)$ với ràng buộc $\text{LOOK\_MIN} = 6$ pixel và tỷ lệ tối đa $\text{LOOK\_MAX} = 0.45$ kích thước ảnh.
+After cropping to the active playfield (`fbox`), each frame is downscaled using box averaging (`BOX`) so its longest side does not exceed $L_{\mathrm{side}} = 400$ px (`LOOK_SIDE`). Given a normalized bounding box $(x, y, w, h)$ on the $[0, 999]$ grid from Coach or Lab, `Look` converts it to pixel coordinates $(x_0, y_0, W_b, H_b)$ subject to minimum dimension $L_{\min} = 6$ px (`LOOK_MIN`) and maximum relative extent $L_{\max} = 0.45$ (`LOOK_MAX`) of image dimensions.
 
-**Biểu đồ màu phân biệt 3D (Discriminative Color Histogram)**: Mỗi điểm ảnh RGB được lượng tử hóa về không gian $16 \times 16 \times 16$ bin bằng phép dịch bit $q_c = \lfloor I_c / 16 \rfloor$ ($c \in \{R, G, B\}$). Biểu đồ đếm $h \in \mathbb{R}^{16 \times 16 \times 16}$ được làm mịn lần lượt dọc ba trục màu bằng nhân tích chập rời rạc $\left[\frac{1}{4}, \frac{2}{4}, \frac{1}{4}\right]$ để kháng nhiễu nén JPEG. Gọi $B$ là tập pixel trong hộp biên, $O \subseteq B$ là tập pixel thuộc đối tượng (loại bỏ pixel tĩnh nếu có ít nhất $\max(8, 0.25|B|)$ pixel động trong $B$), và $R_{\text{near}}$ là vành đai lân cận quanh $B$ với biên đệm $m = \max(4, \lfloor W_b/2 \rfloor, \lfloor H_b/2 \rfloor)$. Sau khi chuẩn hóa phân phối $\hat{h}_{\text{in}}, \hat{h}_{\text{out}}, \hat{h}_{\text{ring}}$, độ nổi bật cục bộ so với nền gần và bảng tra cứu độ phân biệt màu $\text{LUT}$ được định nghĩa:
+**3D Discriminative Color Histogram**: Every RGB pixel is quantized into $16 \times 16 \times 16$ bins via $q_c = \lfloor I_c / 16 \rfloor$ ($c \in \{R, G, B\}$). The count histogram $h \in \mathbb{R}^{16 \times 16 \times 16}$ is smoothed sequentially along all three color axes with the discrete kernel $\left[\frac{1}{4}, \frac{2}{4}, \frac{1}{4}\right]$ to absorb JPEG compression artifacts. Let $B$ denote the pixel set inside the box, $O \subseteq B$ the foreground subset (excluding static pixels when at least $\max(8, 0.25\lvert B\rvert)$ dynamic pixels exist inside $B$), and $R_{\mathrm{near}}$ the surrounding ring padded by $m = \max(4, \lfloor W_b/2 \rfloor, \lfloor H_b/2 \rfloor)$. Given normalized histograms $\hat{h}_{\mathrm{in}}$, $\hat{h}_{\mathrm{out}}$, and $\hat{h}_{\mathrm{ring}}$, local prominence $S_{\mathrm{out}}$ (`stands_out`) and the color discriminability lookup table $L(b)$ (`LUT`) are defined as:
 
-$$\text{stands\_out} = 1 - \sum_{b \in \{0,\dots,15\}^3} \min\!\left(\hat{h}_{\text{in}}(b),\, \hat{h}_{\text{ring}}(b)\right)$$
+$$
+S_{\mathrm{out}} = 1 - \sum_{b \in \{0,\dots,15\}^3} \min\left(\hat{h}_{\mathrm{in}}(b),\, \hat{h}_{\mathrm{ring}}(b)\right)
+$$
 
-$$\text{LUT}(b) = \frac{\hat{h}_{\text{in}}(b)}{\hat{h}_{\text{in}}(b) + 4.0\,\hat{h}_{\text{out}}(b) + 10^{-6}}$$
+$$
+L(b) = \frac{\hat{h}_{\mathrm{in}}(b)}{\hat{h}_{\mathrm{in}}(b) + 4.0\,\hat{h}_{\mathrm{out}}(b) + 10^{-6}}
+$$
 
-Nếu $\text{stands\_out} < \text{LOOK\_OUT} = 0.15$, hộp biên bị loại là nền rỗng (`'empty'`). Tại mỗi khung hình mới kích thước $(H, W)$, bản đồ xác suất màu $p(u, v) = \text{LUT}(q(u, v))$ (đặt bằng $0$ trên mặt nạ tĩnh nếu đối tượng không cố định) được tính tổng cửa sổ $W_b \times H_b$ trong độ phức tạp $O(HW)$ nhờ ảnh tích phân 2D $I$, cho phản hồi màu chuẩn hóa theo giá trị tham chiếu ban đầu $r_{\text{ref}} = \max(10^{-6}, C_0(x_c, y_c))$:
+If $S_{\mathrm{out}} < \tau_{\mathrm{out}} = 0.15$ (`LOOK_OUT`), the box is rejected as background (`'empty'`). On each incoming frame of size $(H, W)$, the pixel probability map $p(u, v) = L(q(u, v))$ (zeroed on the static mask for moving objects) is averaged over $W_b \times H_b$ windows in $O(HW)$ time via a 2D integral image, producing a color score normalized against the initial reference response $r_{\mathrm{ref}} = \max(10^{-6}, C_0(x_c, y_c))$:
 
-$$C(x, y) = \frac{1}{W_b H_b} \sum_{u,v \in \text{Box}(x, y)} p(u, v), \qquad s_{\text{col}}(x, y) = \min\!\left(1.0,\, \frac{C(x, y)}{r_{\text{ref}}}\right)$$
+$$
+C(x, y) = \frac{1}{W_b H_b} \sum_{(u,v) \in \mathrm{Box}(x, y)} p(u, v), \qquad s_{\mathrm{col}}(x, y) = \min\left(1.0,\, \frac{C(x, y)}{r_{\mathrm{ref}}}\right)
+$$
 
-**Ràng buộc liên tục không gian và so khớp mẫu đa hướng**: Với truy vấn đơn mục tiêu `s.see`, nếu đối tượng được nhìn thấy cách đó $\Delta t_{\text{gone}} < 3.0$ giây tại $(x_{\text{prev}}, y_{\text{prev}})$, bản đồ điểm chịu phạt khoảng cách chuẩn hóa:
+**Spatial Continuity Leash and Multi-Orientation Template Matching**: For single-target queries (`s.see`), if the object was last detected $\Delta t_{\mathrm{gone}} < 3.0$ s ago at $(x_{\mathrm{prev}}, y_{\mathrm{prev}})$, a normalized distance penalty is applied:
 
-$$s(x, y) = s_{\text{col}}(x, y) - \lambda \min\!\left(1.0,\, \frac{1}{0.3}\sqrt{\left(\frac{x - x_{\text{prev}}}{W}\right)^2 + \left(\frac{y - y_{\text{prev}}}{H}\right)^2}\right)$$
+$$
+s(x, y) = s_{\mathrm{col}}(x, y) - \lambda \min\left(1.0,\, \frac{1}{0.3}\sqrt{\left(\frac{x - x_{\mathrm{prev}}}{W}\right)^2 + \left(\frac{y - y_{\mathrm{prev}}}{H}\right)^2}\right)
+$$
 
-trong đó $(\lambda, \tau_{\text{keep}}) = (0.5, 0.38)$ khi $\Delta t_{\text{gone}} < 1.0$ giây và $(0.25, 0.50)$ khi $\Delta t_{\text{gone}} \ge 1.0$ giây (còn `s.all` đặt $\text{near} = \text{None}$ và $\tau_{\text{keep}} = \text{LOOK\_KEEP} = 0.50$). Tập mẫu $\mathcal{T}$ gồm ảnh gốc `patch`, ảnh lật ngang `patch[:, ::-1]`, và khi `LOOK_ROT = True` với tỷ lệ khung $0.5 < W_b / H_b < 2$ sẽ bổ sung thêm ba phép xoay $90^\circ$ ($k \in \{1, 3, 2\}$, co giãn lại về $(W_b, H_b)$ khi cần). Với mỗi ứng viên đỉnh cục bộ vượt $0.8\,\tau_{\text{keep}}$ (sau triệt cực đại cục bộ bán kính $r_x = \max(2, \lfloor 2W_b/3 \rfloor)$, $r_y = \max(2, \lfloor 2H_b/3 \rfloor)$), `Look._pattern` tìm tương quan chéo chuẩn hóa `TM_CCOEFF_NORMED` tốt nhất $t^*$ trên vùng lân cận biên $m_p = 3 + \max(W_b, H_b)//3$ và tổng hợp điểm cuối:
+where $(\lambda, \tau_{\mathrm{keep}}) = (0.5, 0.38)$ for $\Delta t_{\mathrm{gone}} < 1.0$ s and $(0.25, 0.50)$ for $\Delta t_{\mathrm{gone}} \ge 1.0$ s (while `s.all` disables the leash with `near = None` and uses $\tau_{\mathrm{keep}} = 0.50$, i.e., `LOOK_KEEP`). The template set $\mathcal{T}$ consists of the original `patch`, its horizontal flip `patch[:, ::-1]`, and when `LOOK_ROT = True` with aspect ratio $0.5 < W_b / H_b < 2$, three $90^\circ$ rotations ($k \in \{1, 3, 2\}$, resized back to $(W_b, H_b)$ when needed). For each local peak above $0.8\,\tau_{\mathrm{keep}}$ after non-maximum suppression with radii $r_x = \max(2, \lfloor 2W_b/3 \rfloor)$ and $r_y = \max(2, \lfloor 2H_b/3 \rfloor)$, `Look._pattern` computes normalized cross-correlation (`TM_CCOEFF_NORMED`) over a search region $\Omega$ padded by $m_p = 3 + \lfloor \max(W_b, H_b)/3 \rfloor$ and combines the scores:
 
-$$t^* = \max_{T \in \mathcal{T}} \max_{(p_x, p_y) \in \text{ROI}} \text{NCC}(\text{ROI}, T)(p_x, p_y), \qquad v = 0.6\,s(x, y) + 0.4\,t^*$$
+$$
+t^* = \max_{T \in \mathcal{T}} \max_{(p_x, p_y) \in \Omega} \mathrm{NCC}(\Omega, T)(p_x, p_y), \qquad v = 0.6\,s(x, y) + 0.4\,t^*
+$$
 
-Nếu $t^* > 0.6$, tâm đối tượng được hiệu chỉnh về tọa độ mẫu $(t_x^*, t_y^*)$; ứng viên được giữ khi $v \ge \tau_{\text{keep}}$ và cách các ứng viên đã chọn quá $W_b/2$ hoặc $H_b/2$.
+If $t^* > 0.6$, the detection center snaps to the template peak $(t_x^*, t_y^*)$. Candidates are kept when $v \ge \tau_{\mathrm{keep}}$ and separated from already accepted detections by more than $W_b/2$ horizontally or $H_b/2$ vertically.
 
-### 2.3. Bộ lọc không gian và cường độ cho `Turn-Race` (`_turn_already_played`)
+### 2.3. Spatial and Intensity Criterion for `Turn-Race` (`_turn_already_played`)
 
-Trong trò chơi theo lượt, Coach tính toán bất đồng bộ từ ảnh chụp $S_{\text{plan}}$ tại thời điểm gửi yêu cầu $t_{\text{plan}}$. Trong lúc chờ Coach, Fast Actor có thể đã nhấp vào một ô bật/tắt; nếu Coach trả về cùng cú nhấp đó ở `MODE: turns`, tác tử sẽ vô tình tắt ngược lựa chọn vừa mở. Bộ lọc `OURS_TURN_RACE` chặn cú nhấp trễ khi đề xuất của Coach là một lệnh `click` đơn tại $(x, y)$ trên lưới $[0, 999]$ và hành động hoàn tất gần nhất sau $t_{\text{plan}}$ là một lệnh `click` đơn của Actor (`source == 'act'`) dùng cùng nút chuột tại $(u, v)$ thỏa mãn điều kiện bán kính Euclid:
+In turn-based games, Coach plans asynchronously from snapshot $S_{\mathrm{plan}}$ captured at request time $t_{\mathrm{plan}}$. While Coach is running, Fast Actor may click a toggle tile; if Coach later returns the same click under `MODE: turns`, the agent reverses its own selection. The `OURS_TURN_RACE` guard suppresses a delayed Coach command when Coach proposes a single `click` at $(x, y)$ on $[0, 999]$ and the latest completed action after $t_{\mathrm{plan}}$ is a single Actor `click` (`source == 'act'`) using the same mouse button at $(u, v)$ within Euclidean radius $14$:
 
-$$(x - u)^2 + (y - v)^2 \le 14^2$$
+$$
+(x - u)^2 + (y - v)^2 \le 14^2
+$$
 
-Tọa độ $(x, y)$ trong khung cắt $(l, t, r, b)$ trên ảnh gốc $(W, H)$ được ánh xạ về ảnh thu nhỏ $96 \times 54$ (`prev_small`, `plan_view`):
+Coordinates $(x, y)$ within crop $(l, t, r, b)$ of the full frame $(W, H)$ map to the downsampled $96 \times 54$ comparison buffers (`prev_small` and `plan_view`) via:
 
-$$c_x = \left\lfloor \frac{\big(l + (r - l)\cdot x / 1000\big)\cdot 96}{W} \right\rfloor, \qquad c_y = \left\lfloor \frac{\big(t + (b - t)\cdot y / 1000\big)\cdot 54}{H} \right\rfloor$$
+$$
+c_x = \left\lfloor \frac{\left(l + (r - l)\cdot x / 1000\right)\cdot 96}{W} \right\rfloor, \qquad c_y = \left\lfloor \frac{\left(t + (b - t)\cdot y / 1000\right)\cdot 54}{H} \right\rfloor
+$$
 
-Đặt bản đồ chênh lệch tuyệt đối $D = |S_{\text{prev}} - S_{\text{plan}}|$ và mảnh cục bộ kích thước tối đa $5 \times 5$ quanh tâm $(c_x, c_y)$ là $P = D[\max(0, c_y - 2):c_y + 3,\, \max(0, c_x - 2):c_x + 3]$. Cú nhấp bị coi là đã được thực thi và bị hủy bỏ (`turn_ops = None`, `turn_until = last_elapsed`) khi đồng thời thỏa mãn ngưỡng mật độ và độ tương phản cục bộ so với nền:
+Let $D = \lvert S_{\mathrm{prev}} - S_{\mathrm{plan}} \rvert$ be the absolute frame difference map and let $P$ be the local patch of size up to $5 \times 5$ centered at $(c_x, c_y)$ (spanning rows $\max(0, c_y - 2)$ through $c_y + 2$ and columns $\max(0, c_x - 2)$ through $c_x + 2$). The click is treated as already executed and dropped (`turn_ops = None`, `turn_until = last_elapsed`) when both local pixel count and relative contrast exceed their thresholds:
 
-$$\sum_{(i,j) \in P} \mathbb{I}(P_{i,j} > 0.12) \ge 4 \quad \land \quad \bar{P} > 0.06 + 3\bar{D}$$
+$$
+\sum_{(i,j) \in P} \mathbb{I}(P_{i,j} > 0.12) \ge 4 \quad \land \quad \bar{P} > 0.06 + 3\bar{D}
+$$
 
-Điều kiện $\bar{P} > 0.06 + 3\bar{D}$ loại trừ trường hợp thay đổi toàn màn hình hoặc nhiễu HUD làm kích hoạt nhầm.
+The relative contrast term $\bar{P} > 0.06 + 3\bar{D}$ prevents full-screen transitions or ambient HUD flicker from triggering false suppression.
 
-### 2.4. Giao thức thời gian chờ thích ứng và quyền sở hữu giữa Coach và `LabWorker`
+### 2.4. Adaptive Cooldown and Coach/Lab Ownership Protocol
 
-Điều kiện kích hoạt vòng phân tích mới `_lab_due(t)` yêu cầu đồng thời: không trong `turn_hold`, đã có `notes`, không ở màn hình menu, bộ đệm ghi hình đạt $|\mathcal{R}_{\text{lab}}| \ge \text{LAB\_MIN\_FRAMES} = 25$ (trên sức chứa `LAB_REC = 150` tương đương $30$ giây ở $5$ Hz), khoảng cách từ vòng trước $t - t_{\text{lab}} \ge \text{LAB\_GAP\_S} = 5.0$ giây, điểm số không tăng trong $t - t_{\text{rise}} \ge \text{LAB\_STALL\_S} = 25.0$ giây, và đã qua mốc mở khóa thích ứng $t \ge t_{\text{next\_ok}}$.
+Triggering a new Lab round in `_lab_due(t)` requires all of the following: not in `turn_hold`, non-empty `notes`, not on a menu screen, recording buffer length $\lvert \mathcal{R}_{\mathrm{lab}} \rvert \ge 25$ (`LAB_MIN_FRAMES`, buffer capacity `LAB_REC = 150`, equivalent to $30$ s at $5$ Hz), elapsed time since the previous round $t - t_{\mathrm{lab}} \ge 5.0$ s (`LAB_GAP_S`), score stalled for $t - t_{\mathrm{rise}} \ge 25.0$ s (`LAB_STALL_S`), and $t \ge t_{\mathrm{next}}$ (`lab_next_ok`).
 
-Thay vì dùng khoảng chờ cố định $5$ giây như bản gốc B20 (gây lặp vô ích trên trò chơi `SCORE: ?`), `v6` cập nhật mốc $t_{\text{next\_ok}}$ theo kết quả vòng Lab tại thời điểm $t$ và số vòng rỗng/lỗi/từ chối liên tiếp $k_{\text{empty}}$:
+Instead of the fixed $5.0$ s gap in upstream B20 (which causes continuous thrashing on `SCORE: ?` games), `v6` sets the next eligible time $t_{\mathrm{next}}$ according to the round outcome at time $t$ and the consecutive empty, errored, or refused streak $k_{\mathrm{empty}}$ (`lab_empty_streak`):
 
-$$t_{\text{next\_ok}} = \begin{cases} t + 15.0 & \text{nếu cài đặt mới hoặc giữ nguyên controller } (\text{LAB\_INSTALL\_GAP\_S}), \\ t + 20.0 & \text{nếu vòng hết hạn/rỗng/lỗi/từ chối với } k_{\text{empty}} < 2 \text{ } (\text{LAB\_EMPTY\_GAP\_S}), \\ t + 30.0 & \text{nếu vòng rỗng/lỗi/từ chối với } k_{\text{empty}} \ge 2 \text{ } (\text{LAB\_EMPTY\_GAP\_LONG\_S}). \end{cases}$$
+$$
+t_{\mathrm{next}} = \begin{cases}
+t + 15.0 & \text{if a controller is installed or kept,} \\
+t + 20.0 & \text{if stale, expired, empty, errored, or refused with } k_{\mathrm{empty}} < 2, \\
+t + 30.0 & \text{if empty, errored, or refused with } k_{\mathrm{empty}} \ge 2.
+\end{cases}
+$$
 
-Biến $k_{\text{empty}}$ được đặt lại về $0$ khi cài đặt thành công, khi điểm số tăng ($v_{\text{score}} > v_{\text{prev}}$), hoặc khi bản ghi bị làm mới do đổi khung cắt hay gián đoạn khung hình trên $3.0$ giây.
+These three tiers correspond to `LAB_INSTALL_GAP_S = 15.0`, `LAB_EMPTY_GAP_S = 20.0`, and `LAB_EMPTY_GAP_LONG_S = 30.0` (stale completions and expired `lab_hold` entries wait `20.0` s without incrementing $k_{\mathrm{empty}}$). The counter $k_{\mathrm{empty}}$ resets to $0$ upon a successful install, a score increase ($v_{\mathrm{score}} > v_{\mathrm{prev}}$), or a recording clear triggered by a crop change or a frame gap exceeding $3.0$ s.
 
-Để triệt tiêu tranh chấp ghi đè giữa Coach và Lab:
+Two symmetric guards prevent overwrite races between Coach and Lab:
 
-1. **Bảo vệ controller và hộp `Looks` của Lab khỏi Coach**: Khi phản hồi Coach gửi đi ở thời điểm $t_{\text{req}}$ quay về lúc $t_{\text{now}}$, nếu controller hiện hành đang bật với `ctl_owner == 'lab'` và thỏa mãn
+1. **Protecting Lab controllers and `Looks` boxes from Coach**: When a Coach request sent at $t_{\mathrm{req}}$ arrives at $t_{\mathrm{now}}$, if the active controller has `ctl_owner == 'lab'` and satisfies
 
-$$t_{\text{req}} < t_{\text{lab\_inst}} \quad \lor \quad (t_{\text{now}} - t_{\text{lab\_inst}} < \text{LAB\_PROTECT\_S} = 12.0\text{ s})$$
+$$
+t_{\mathrm{req}} < t_{\mathrm{inst}} \quad \lor \quad \left(t_{\mathrm{now}} - t_{\mathrm{inst}} < \tau_{\mathrm{prot}}\right)
+$$
 
-thì mọi chỉ thị `CODE:` của Coach (trừ `CODE: keep`) đều bị bỏ qua và ghi nhận vào `lab_ctl_protected`. Tương tự, nếu $t_{\text{req}} < t_{\text{lab\_looks}}$, dòng `OBJECTS:` cũ từ Coach không được ghi đè lên hộp đối tượng mà Lab vừa kiểm định (`lab_looks_protected`).
-2. **Bảo vệ controller mới của Coach khỏi Lab**: Nếu trong lúc Lab đang chạy mà Coach đã cài đặt controller mới (`c.src != src0`), kết quả của Lab được giữ trong `lab_hold` tối đa $30.0$ giây và nhường ít nhất $\text{LAB\_SETTLE\_S} = 12.0$ giây; nếu controller của Coach ghi được điểm trong cửa sổ này, Lab tự hủy ứng viên (`lab_scoring`).
+where $t_{\mathrm{inst}}$ is `lab_installed_t` and $\tau_{\mathrm{prot}} = 12.0$ s (`LAB_PROTECT_S`), then any Coach `CODE:` directive other than `CODE: keep` is ignored and logged in `lab_ctl_protected`. Likewise, if $t_{\mathrm{req}} < t_{\mathrm{looks}}$ (`lab_looks_t`), stale Coach `OBJECTS:` boxes cannot overwrite Lab-validated boxes (`lab_looks_protected`).
+2. **Protecting new Coach controllers from Lab**: If Coach installed a new controller while Lab was running (`c.src != src0`), Lab's candidate waits in `lab_hold` for up to $30.0$ s and yields at least `LAB_SETTLE_S = 12.0` s; if Coach's controller scores during this window, Lab discards its candidate (`lab_scoring`).
 
-### 2.5. Ngưỡng bảo vệ lệnh nhấn sắp thực thi `_pending_press` ở v6.1
+### 2.5. Pending-Press Horizon `_pending_press` in v6.1
 
-Trong vòng lặp $5$ Hz của controller, nếu `control(s)` phát ra một chuỗi `sequence` gồm nhiều bước (ví dụ `hold d 300; tap Space`), lượt gọi kế tiếp sau $0.2$ giây có thể ghi đè chuỗi trước khi bước nhấn thứ hai kịp kích hoạt. Ở `v6.1`, hàm `_pending_press(obs, t)` kiểm tra chương trình đang chạy $\mathcal{P} = \text{obs.program}$ khi nó thuộc đúng lượt phát cuối cùng của controller (`run_entry['t'] == ctl.last_t`), còn thời lượng thực thi (`program_left_s > 0`), và không bị đánh rơi. Với thời điểm bắt đầu $t_0 = t_{\text{commit\_until}} - \Delta t_{\text{commit}}$, tốc độ khung hình $\text{fps}$ (mặc định $20$), và chỉ số khung hình hiện tại $f$, chân trời bảo vệ $0.6$ giây quy đổi sang số khung hình là:
+In the $5$ Hz controller loop, if `control(s)` emits a multi-step `sequence` (such as `hold d 300; tap Space`), the next tick $0.2$ s later can overwrite the sequence before the second step presses its key. In `v6.1`, `_pending_press(obs, t)` inspects the active program $\mathcal{P}$ (`obs.program`) whenever it belongs to the controller's latest emission (`run_entry['t'] == ctl.last_t`), has positive remaining time (`program_left_s > 0`), and was not dropped. With emission start time $t_0 = t_{\mathrm{until}} - \Delta t_{\mathrm{commit}}$, frame rate $r_{\mathrm{fps}}$ (default $20$), and current frame index $f$, the $0.6$ s protection horizon in frames is:
 
-$$R = \text{round}\!\left((t_0 + 0.6 - t)\cdot \text{fps}\right)$$
+$$
+R = \mathrm{round}\left((t_0 + 0.6 - t)\cdot r_{\mathrm{fps}}\right)
+$$
 
-Nếu $R > 0$ và tồn tại bước kế tiếp $s_j \in \mathcal{P}[1:]$ có $s_j.\text{start\_frame} \le f + R$ chứa ít nhất một phím hoặc nút chuột mới chưa nằm trong tập đang giữ $H$ (tức $(K(s_j) \setminus K(H)) \cup (B(s_j) \setminus B(H)) \neq \emptyset$), `_ctl_step` lập tức trả về `Action('skip')` để chuỗi hoàn tất cú nhấn mà không làm mất khả năng ngắt tức thời đối với các lệnh giữ đơn thuần hoặc lệnh thả phím.
+If $R > 0$ and any upcoming step $s_j \in \mathcal{P}[1:]$ has start frame $\le f + R$ and introduces at least one new key or mouse button outside the currently held set $H$,
 
-## 3. Chi tiết triển khai và các tinh chỉnh của v6.1
+$$
+\left(K(s_j) \setminus K(H)\right) \cup \left(B(s_j) \setminus B(H)\right) \neq \emptyset,
+$$
 
-### 3.1. Bảng tổng hợp các cờ tính năng và tham số chủ chốt
+then `_ctl_step` immediately returns `Action('skip')` so the scheduled press fires while plain holds and release-only steps remain immediately interruptible.
 
-Toàn bộ cơ chế trong `gga-v6-hybrid-looks-lab.ipynb` được đóng gói sau các cờ boolean độc lập và dựng lặp lại xác định thông qua [build_v6_notebook.py](file:///home/danglong/projects/gga-agent/notebooks/v6-hybrid-looks-lab/build_v6_notebook.py) từ nền B20 đã ghim:
+## 3. Implementation Details and v6.1 Refinements
 
-| Cờ / Tham số | Giá trị mặc định | Phiên bản | Vai trò kỹ thuật và hành vi thực thi |
+### 3.1. Feature Flags and Key Parameters
+
+Every mechanism in [gga-v6-hybrid-looks-lab.ipynb](gga-v6-hybrid-looks-lab.ipynb) sits behind an explicit boolean flag or constant and is deterministically assembled from the pinned B20 base by [build_v6_notebook.py](build_v6_notebook.py):
+
+| Flag / Parameter | Default | Version | Technical Role and Runtime Behavior |
 |---|---:|---|---|
-| `USE_SOLVERS` | `True` | v6 | Định tuyến $4$ trò chơi mẫu sang bộ giải pixel qua `solvers/dispatch.py`; $100\%$ trò chơi ẩn đi qua `StartStepAgent(QwenAgent)`. |
-| `OURS_FIELDS` | `True` | v6 (B2) | Cứu các trường phản hồi của Coach không phân biệt hoa thường hoặc bọc in đậm Markdown (`**mode**:`). |
-| `OURS_DIGIT_KEYS` | `True` | v6 (B2) | Phân giải đúng phím chữ số sau `tap`/`hold` (ví dụ `tap 4 2` thành nhấn `Digit4` hai lần thay vì nuốt số `4` làm số lần lặp). |
-| `OURS_CTL_RESUME` | `True` | v6 (B2) | Lưu ảnh nhỏ trước khi dừng do `delta > BIG_CHANGE` ($0.22$); tự khôi phục controller nếu khung hình quay lại trạng thái cũ sau chớp hiệu ứng. |
-| `OURS_CTL_QUIET` | `True` | v6 (B2) | Nâng ngưỡng im lặng khi controller trả về `''` (giữ nguyên thao tác) từ $5.0$ giây lên $15.0$ giây. |
-| `OURS_REFLECT` | `True` | v6 (B2) | Lưu tối đa $3$ ghi chép `REFLECT: cause; change` gần nhất sau mỗi lần kết thúc lượt chơi để truyền qua các lần thử lại. |
-| `OURS_START_CAP` | `True` | v6 (B2) | Giới hạn thời gian dò menu của `StartStepAgent` ($0.8$ giây / $2$ lần thử nếu đã có phím hiệu quả, hoặc $2.2$ giây / $5$ lần thử, tối đa $6.0$ giây). |
-| `OURS_STALL_FRAME` | `True` | v6 (B2) | Đính kèm khung hình phụ khi màn hình đóng băng (`frozen >= 2`) hoặc kẹt vòng lặp để Actor quan sát nguyên nhân. |
-| `OURS_LOOKS` | `True` | v6 (B19) | Bật mô hình theo dõi ngoại hình `Looks` (`MAX = 8` đối tượng, cung cấp `s.see` và `s.all` cho controller). |
-| `LAB_ON` / `LAB_LOOKS` | `True` / `True` | v6 (B20) | Bật luồng `LabWorker` (tối đa `LAB_STEPS = 5` lượt/vòng, `LAB_THINK = 800`, `LAB_OUT = 1600`, cắt hội thoại ở `LAB_TRIM_AT = 26000` token) kèm kiểm định hộp `Looks`. |
-| `LAB_PROTECT_S` | `12.0` s | v6 | Cửa sổ bảo vệ controller do Lab cài đặt khỏi lệnh ghi đè hoặc `CODE: none` của Coach. |
-| `OURS_SAFE_CTL_SWAP` | `True` | v6 | Chạy thử `ctl_trial` (dừng ngay ở lỗi đầu tiên) và gọi trực tiếp trên `ctl_vnow` trước khi thay thế controller đang chạy; lỗi thử giữ nguyên controller cũ. |
-| `OURS_TURN_RACE` | `True` | v6 | Chặn cú nhấp bật/tắt trễ của Coach sau khi Actor đã nhấp cùng vị trí (bán kính $\le 14$, mảnh $5\times 5$ thỏa ngưỡng cường độ). |
-| `OURS_MENU_RECOVERY` | `True` | v6 | Xóa `notes` menu cũ khi rời menu (`BIG_CHANGE`), phát hiện vòng lặp `A-B-A-B` khi `frozen >= 3` và biến thiên dưới `FROZEN_EPS = 0.004`, thử phím thay thế sau $3$ lần thất bại (`tap Enter`, `tap Space`, `tap ArrowDown; tap Enter`). |
-| `OURS_CTL_PENDING_PRESS` | `True` | **v6.1** | Bảo vệ các bước nhấn phím/chuột sắp kích hoạt trong vòng $\le 0.6$ giây của chuỗi `sequence` đang chạy từ controller. |
-| `OURS_TURN_SCENE_GUARD` | `True` | **v6.1** | Hủy ngay hàng đợi `turn_ops` (`turn_ops = None`, `turn_until = el`) khi xảy ra `delta > BIG_CHANGE`, tránh nhấp tọa độ cũ lên màn hình mới. |
-| `TURN_SETTLE_MAX_S` | `2.5` s | **v6.1** | Siết thời gian chờ ổn định tối đa sau bước đi theo lượt từ $3.0$ giây xuống $2.5$ giây (giữ `TURN_SETTLE_S = 0.8` giây). |
-| `Lab._round` rollback | Exception-only | **v6.1** | Chỉ cắt bỏ tin nhắn nối thêm từ `msg_len` trong khối `finally` khi `completed == False` (lỗi hoặc đổi game epoch), giữ nguyên phản hồi phát lại cuối vòng trong trường hợp hoàn tất bình thường. |
+| `USE_SOLVERS` | `True` | v6 | Routes the $4$ public sample games to pixel solvers via `solvers/dispatch.py`; routes $100\%$ of hidden games through `StartStepAgent(QwenAgent)`. |
+| `OURS_FIELDS` | `True` | v6 (B2) | Rescues Coach fields written in lowercase or wrapped in Markdown bold (such as `**mode**:`). |
+| `OURS_DIGIT_KEYS` | `True` | v6 (B2) | Parses digit keys after `tap` or `hold` properly (for example `tap 4 2` emits two `Digit4` taps rather than consuming `4` as the repeat count). |
+| `OURS_CTL_RESUME` | `True` | v6 (B2) | Caches a thumbnail before stopping on `delta > BIG_CHANGE` ($0.22$) and resumes the controller if the playfield returns after transient flashes. |
+| `OURS_CTL_QUIET` | `True` | v6 (B2) | Raises the silence limit when a controller returns `''` (keep current action) from $5.0$ s to $15.0$ s. |
+| `OURS_REFLECT` | `True` | v6 (B2) | Retains up to $3$ recent `REFLECT: cause; change` notes across episodes and retries. |
+| `OURS_START_CAP` | `True` | v6 (B2) | Caps `StartStepAgent` menu probing ($0.8$ s / $2$ tries once an effective key is found, or $2.2$ s / $5$ tries, hard cap $6.0$ s). |
+| `OURS_STALL_FRAME` | `True` | v6 (B2) | Attaches an extra frame when the screen is frozen (`frozen >= 2`) or looping so Actor can inspect the stall. |
+| `OURS_LOOKS` | `True` | v6 (B19) | Enables the `Looks` appearance tracker (`MAX = 8` objects, exposing `s.see` and `s.all` to controllers). |
+| `LAB_ON` / `LAB_LOOKS` | `True` / `True` | v6 (B20) | Enables `LabWorker` (up to `LAB_STEPS = 5` turns/round, `LAB_THINK = 800`, `LAB_OUT = 1600`, conversation trim at `LAB_TRIM_AT = 26000` tokens) with `Looks` box verification. |
+| `LAB_PROTECT_S` | `12.0` s | v6 | Protects a Lab-installed controller from Coach overwrites or `CODE: none` directives. |
+| `OURS_SAFE_CTL_SWAP` | `True` | v6 | Fails `ctl_trial` on the first error and runs a live call on `ctl_vnow` before replacing an active controller; failures leave the existing controller running. |
+| `OURS_TURN_RACE` | `True` | v6 | Suppresses a delayed Coach toggle click when Actor already clicked the same location (radius $\le 14$ and $5 \times 5$ patch passing the contrast criterion). |
+| `OURS_MENU_RECOVERY` | `True` | v6 | Wipes stale menu `notes` on `BIG_CHANGE`, detects frozen `A-B-A-B` loops (`frozen >= 3`, variation below `FROZEN_EPS = 0.004`), and tries fallback keys (`tap Enter`, `tap Space`, `tap ArrowDown; tap Enter`) after $3$ failed menu actions. |
+| `OURS_CTL_PENDING_PRESS` | `True` | **v6.1** | Protects scheduled key or button presses within $\le 0.6$ s in the controller's running `sequence`. |
+| `OURS_TURN_SCENE_GUARD` | `True` | **v6.1** | Drops queued `turn_ops` (`turn_ops = None`, `turn_until = el`) immediately on `delta > BIG_CHANGE` so old coordinates never click a new screen. |
+| `TURN_SETTLE_MAX_S` | `2.5` s | **v6.1** | Tightens maximum post-move settle wait in turn mode from $3.0$ s to $2.5$ s (keeping `TURN_SETTLE_S = 0.8` s). |
+| `Lab._round` rollback | Exception-only | **v6.1** | Deletes appended messages from `msg_len` in `finally` only when `completed == False` (exception or game epoch change), preserving final replay feedback on normal completion. |
 
-Ngoài ra, lớp `LabWorker` trong `v6` được bổ sung khóa `threading.Lock` cùng phương thức `stop_if_idle()` không chặn luồng chính, kết hợp cơ chế hủy theo `epoch` (`cancel_for_new_game`) và bọc `try/except` quanh `fut.result()` để đặt lại `lab_convo` khi máy chủ suy luận phát sinh ngoại lệ.
+Additionally, `LabWorker` in `v6` uses a `threading.Lock` and a non-blocking `stop_if_idle()` method for the main step thread, pairs epoch-based cancellation (`cancel_for_new_game`) with worker cleanup, and wraps `fut.result()` in `try/except` to reset `lab_convo` if the inference backend raises an exception.
 
-### 3.2. Cấu hình phục vụ SGLang (`MAXREQ = 4`)
+### 3.2. SGLang Serving Configuration (`MAXREQ = 4`)
 
-Nhằm phục vụ đồng thời ba luồng suy luận (Fast Actor, Async Coach và LabWorker) kèm một khe dự phòng mà không tạo tắc hàng đợi, cấu hình `CFG` trong [gga-v6-hybrid-looks-lab.ipynb](file:///home/danglong/projects/gga-agent/notebooks/v6-hybrid-looks-lab/gga-v6-hybrid-looks-lab.ipynb) và siêu dữ liệu [kernel-metadata.json](file:///home/danglong/projects/gga-agent/notebooks/v6-hybrid-looks-lab/kernel-metadata.json) được thiết lập như sau:
+To serve all three inference streams (Fast Actor, Async Coach, and LabWorker) plus one spare slot without head-of-line queuing, `CFG` in [gga-v6-hybrid-looks-lab.ipynb](gga-v6-hybrid-looks-lab.ipynb) and [kernel-metadata.json](kernel-metadata.json) configures SGLang as follows:
 
-- **Mô hình và tăng tốc giải mã**: `intel-qwen3.8-flash-next-w4a16-autoround` kết hợp bộ đoán trước MTP `albucino-qwen3-8-flash-next-drafter` (`SPEC = True`, `SPEC_STEPS = 3`, `FRSPEC = True`), nạp sẵn bộ đệm nhị phân SM120 từ `ozertuu/gga-0-414-sglang-cache-builder` và gói phụ thuộc từ `dfranzen/pennyroyal-v253`.
-- **Tham số bộ nhớ và đồng thời**: `CTX = 65536`, `MEMFRAC = 0.94`, `MAXREQ = 4`, `CUDAGRAPH_MAXBS = 4`, `MAMBA_CACHE = 32` ($8$ khe Mamba cho mỗi yêu cầu $\times$ $4$ yêu cầu), `CHUNK = 8192`, `MAX_PREFILL = 16384`, `KVDTYPE = "fp8_e4m3"`, `SSM_DTYPE = "bfloat16"`, `MAMBA_RADIX = "extra_buffer"`, `GDN_MTP_CACHE_MODE = "none"`.
-- **Ngân sách khởi động**: `SERVE_AT_S = 13.5 * 60` ($810$ giây, nằm trong giới hạn cứng $15$ phút của Kaggle). Sau khi cấu hình `MAXREQ = 4` đã được xác minh trực tiếp trên GPU ở lượt commit đầu tiên của `v6` (`FULL_COMMIT = True`), phiên bản `v6.1` chuyển sang `FULL_COMMIT = False` để rút ngắn thời gian commit trong khi vẫn luôn khởi chạy đầy đủ SGLang khi `RERUN = True`.
+- **Model and speculative decoding**: `intel-qwen3.8-flash-next-w4a16-autoround` paired with the MTP drafter `albucino-qwen3-8-flash-next-drafter` (`SPEC = True`, `SPEC_STEPS = 3`, `FRSPEC = True`), prebuilt SM120 binary cache from `ozertuu/gga-0-414-sglang-cache-builder`, and offline wheel dependencies from `dfranzen/pennyroyal-v253`.
+- **Memory and concurrency parameters**: `CTX = 65536`, `MEMFRAC = 0.94`, `MAXREQ = 4`, `CUDAGRAPH_MAXBS = 4`, `MAMBA_CACHE = 32` ($8$ Mamba slots per request $\times$ $4$ requests), `CHUNK = 8192`, `MAX_PREFILL = 16384`, `KVDTYPE = "fp8_e4m3"`, `SSM_DTYPE = "bfloat16"`, `MAMBA_RADIX = "extra_buffer"`, and `GDN_MTP_CACHE_MODE = "none"`.
+- **Startup budget**: `SERVE_AT_S = 13.5 * 60` ($810$ s, inside Kaggle's $15$-minute hard cap). After `MAXREQ = 4` was smoke-tested on GPU during the initial `v6` commit (`FULL_COMMIT = True`), `v6.1` switched to `FULL_COMMIT = False` for fast commits while still launching the full SGLang server whenever `RERUN = True`.
 
-### 3.3. Bộ kiểm thử đơn vị ngoại tuyến
+### 3.3. Offline Unit Test Suite
 
-Hệ thống duy trì hai lớp kiểm thử tự động:
+Verification covers two automated layers:
 
-1. **8 bài kiểm thử nhúng trực tiếp trong notebook (`_run_v6_unit_tests`)**, tự chạy khi `not RERUN`: (1) phân giải phím số `OURS_DIGIT_KEYS`; (2) cứu trường định dạng và lưu `REFLECT`; (3) học hộp và bám mục tiêu di chuyển của `Looks`; (4) chạy tiến trình phụ `lab_worker.py` thực thụ với `analyze`, `replay` và kiểm chứng bắt `TimeoutError` thực sự (`np.linalg.svd` với timeout $0.05$ giây) rồi hồi sinh trên PID mới; (5) hoán đổi controller an toàn, khóa sở hữu `LAB_PROTECT_S = 12.0`, cho phép `CODE: keep`, và thời gian chờ thích ứng trên game `SCORE: ?`; (6) `Turn-Race` bao gồm tọa độ cắt khung, `source = 'act'`, `reset_game`; (7) phát hiện vòng lặp đóng băng `A-B-A-B` và `menu_alternative`; (8) định tuyến `Dispatch` kết hợp kiểm thử `_pending_press` của `v6.1`.
-2. **Kiểm thử mở rộng tại [test_v6_offline.py](file:///home/danglong/projects/gga-agent/notebooks/v6-hybrid-looks-lab/test_v6_offline.py)**: Xác minh bật/tắt cờ (red-green) cho `OURS_SAFE_CTL_SWAP`, `OURS_DIGIT_KEYS`, `OURS_MENU_RECOVERY`, `OURS_TURN_RACE`, `OURS_CTL_PENDING_PRESS` và `OURS_TURN_SCENE_GUARD`, kiểm tra bước tăng thời gian chờ `20.0` giây lên `30.0` giây, dọn `lab_convo` khi `fut.result()` ném ngoại lệ, và luồng chuyển cảnh giữa game mẫu sang game ẩn qua `Agent.step()`.
+1. **8 embedded notebook unit tests (`_run_v6_unit_tests`)**, executed automatically when `not RERUN`: (1) `OURS_DIGIT_KEYS` parsing; (2) Markdown field rescue and `REFLECT` storage; (3) `Looks` learning and moving-target tracking; (4) real `lab_worker.py` subprocess `analyze`, `replay`, and live `TimeoutError` enforcement (`np.linalg.svd` with $0.05$ s timeout) followed by respawn on a fresh PID; (5) `OURS_SAFE_CTL_SWAP`, `LAB_PROTECT_S = 12.0` ownership guard, `CODE: keep` renewal, and adaptive cooldown on `SCORE: ?` games; (6) `Turn-Race` crop coordinate mapping, `source = 'act'` tagging, and `reset_game`; (7) frozen `A-B-A-B` loop detection and `menu_alternative`; (8) `Dispatch` routing alongside `v6.1` `_pending_press` verification.
+2. **Extended offline suite in [test_v6_offline.py](test_v6_offline.py)**: Validates red-green flag toggles for `OURS_SAFE_CTL_SWAP`, `OURS_DIGIT_KEYS`, `OURS_MENU_RECOVERY`, `OURS_TURN_RACE`, `OURS_CTL_PENDING_PRESS`, and `OURS_TURN_SCENE_GUARD`, checks stepped cooldown backoff from `20.0` s to `30.0` s, verifies `lab_convo` reset on `fut.result()` exceptions, and tests scene transitions from sample games to hidden games through `Agent.step()`.
 
-## 4. Kết quả thực nghiệm, phân tích phương sai và giới hạn
+## 4. Experimental Results, Variance Analysis, and Limitations
 
-### 4.1. Tổng hợp kết quả đo đạc
+### 4.1. Summary of Measured Results
 
-| Phiên bản | Cấu hình cốt lõi | Xác minh trên Kaggle (`NvidiaRtxPro6000`) | Public LB |
+| Version | Core Configuration | Kaggle Verification (`NvidiaRtxPro6000`) | Public LB |
 |---|---|---|---:|
-| `v5` | Pure Generalist Qwen3.8 (`ozertuu` stack, không dùng bộ giải mẫu) | Commit nhanh $29$ giây (`FULL_COMMIT = False`) | `0.189` |
-| `v6` | Hybrid B20+: 4 Solvers + B2 + `Looks` + `LabWorker` (`MAXREQ = 4`, `MAMBA_CACHE = 32`) + khóa đồng bộ | Khởi động SGLang $363$ giây (`FULL_COMMIT = True`), $8/8$ kiểm thử đạt, Actor + Coach sống ổn định, đỉnh giải mã **$229$ tok/s** | `0.389` |
-| `v6.1` | `v6` + `OURS_CTL_PENDING_PRESS` + `OURS_TURN_SCENE_GUARD` + `Lab._round` rollback ngoại lệ + `TURN_SETTLE_MAX_S = 2.5` | Commit nhanh $29$ giây (`FULL_COMMIT = False`), $8/8$ kiểm thử v6.1 đạt trên Kaggle | **`0.410`** |
+| `v5` | Pure Generalist Qwen3.8 (`ozertuu` stack, no sample solvers) | Fast commit $29$ s (`FULL_COMMIT = False`) | `0.189` |
+| `v6` | Hybrid B20+: 4 Solvers + B2 + `Looks` + `LabWorker` (`MAXREQ = 4`, `MAMBA_CACHE = 32`) + sync guards | Full SGLang smoke $363$ s (`FULL_COMMIT = True`), $8/8$ tests passed, live Actor + Coach healthy, peak decode **$229$ tok/s** | `0.389` |
+| `v6.1` | `v6` + `OURS_CTL_PENDING_PRESS` + `OURS_TURN_SCENE_GUARD` + exception-only `Lab._round` rollback + `TURN_SETTLE_MAX_S = 2.5` | Fast commit $29$ s (`FULL_COMMIT = False`), $8/8$ v6.1 tests passed on Kaggle | **`0.410`** |
 
-### 4.2. Diễn giải bước nhảy `0.389` lên `0.410` và đánh giá phương sai trung thực
+### 4.2. Interpreting the `0.389` to `0.410` Jump and Variance Caveat
 
-So với mốc trung vị cộng đồng B2 (`0.362`), cả `v6` (`0.389`, khoảng $+1.4\sigma$) và `v6.1` (`0.410`, khoảng $+2.4\sigma$) đều vượt lên vùng trên phân phối, đạt mục tiêu thiết kế $\ge 0.40$ ở `v6.1`. Về mặt cơ chế, mức cải thiện $+0.021$ từ `v6` lên `v6.1` nhất quán với các bản sửa lỗi có cơ sở vật lý rõ ràng: `OURS_CTL_PENDING_PRESS` ngăn controller tự hủy chuỗi phím/chuột của chính mình ở nhịp $5$ Hz, `OURS_TURN_SCENE_GUARD` loại bỏ cú nhấp mồ côi khi chuyển cảnh, và `TURN_SETTLE_MAX_S = 2.5` tăng số nước đi thực tế trong trò chơi theo lượt có hoạt ảnh nhẹ.
+Relative to the B2 community mean (`0.362`), both `v6` (`0.389`, roughly $+1.4\sigma$) and `v6.1` (`0.410`, roughly $+2.4\sigma$) sit in the upper tail of the empirical distribution, with `v6.1` crossing the $0.40$ target. Mechanistically, the $+0.021$ gain from `v6` to `v6.1` aligns with concrete bug fixes: `OURS_CTL_PENDING_PRESS` stops the $5$ Hz controller from cancelling its own scheduled presses, `OURS_TURN_SCENE_GUARD` eliminates orphaned clicks across scene transitions, and `TURN_SETTLE_MAX_S = 2.5` increases move throughput on lightly animated turn-based boards.
 
-Tuy nhiên, trên tinh thần nghiêm ngặt về thống kê thực nghiệm, **không thể khẳng định toàn bộ chênh lệch $+0.021$ đến từ hiệu ứng thuần túy của bốn bản vá `v6.1`**. Với độ lệch chuẩn thực nghiệm $\sigma \approx 0.020$ trên tập $16$ trò chơi Public LB, độ lệch chuẩn của hiệu hai lần chạy đơn lẻ là $\sqrt{2}\,\sigma \approx 0.028$. Do đó, khoảng chênh $+0.021$ chỉ tương đương $0.74\times \sqrt{2}\,\sigma$ (hay khoảng $1.05\sigma$ so với một lần đo) và hoàn toàn nằm trong vùng giao thoa của nhiễu ngẫu nhiên giữa các lượt đánh giá. Điểm số `0.410` nên được diễn giải là bằng chứng thực nghiệm tích cực kết hợp cùng kiểm chứng đơn vị đầy đủ, chứ chưa phải bằng chứng có ý nghĩa thống kê độc lập nếu không chạy lặp nhiều lần.
+From an empirical statistics standpoint, however, **the $+0.021$ difference cannot be attributed solely to the four `v6.1` patches**. Given $\sigma \approx 0.020$ across the $16$-game Public LB suite, the standard deviation of the difference between two single runs is $\sqrt{2}\,\sigma \approx 0.028$. A $+0.021$ shift is therefore only $0.74\sqrt{2}\,\sigma$ (roughly $1.05\sigma$ of a single run) and sits well inside normal evaluation noise. The `0.410` score should be read as positive empirical evidence backed by targeted unit tests rather than standalone statistical proof without repeated evaluations.
 
-### 4.3. Giới hạn của kiến trúc `LabWorker` với `MAXREQ = 4` và động lực cho v7.0
+### 4.3. Limitations of `LabWorker` under `MAXREQ = 4` and Motivation for v7.0
 
-Mặc dù `v6.1` đạt `0.410` Public LB và chạy ổn định về mặt kỹ thuật, thực nghiệm sâu hơn chỉ ra hai đánh đổi cấu trúc của việc duy trì `LabWorker` trên cấu hình `MAXREQ = 4`, `MAMBA_CACHE = 32`:
+Although `v6.1` reached `0.410` Public LB and ran stably, deeper analysis exposes two structural trade-offs in keeping `LabWorker` enabled under `MAXREQ = 4` and `MAMBA_CACHE = 32`:
 
-1. **Tranh chấp tài nguyên GPU và thu hẹp khoảng trống KV-cache**: Việc nhân đôi số yêu cầu đồng thời từ `MAXREQ = 2` (`MAMBA_CACHE = 16`) lên `MAXREQ = 4` (`MAMBA_CACHE = 32`) buộc SGLang cấp phát thêm bộ đệm trạng thái Mamba và chia sẻ băng thông prefill/decode khi vòng `Lab` (tối đa $5$ lượt, mở đầu đa phương thức $2$ ảnh, ngân sách $800 + 1600$ token mỗi lượt) chạy song song với Fast Actor và Coach trên các trò chơi thời gian thực đang chững điểm. Sự tranh chấp này làm tăng độ trễ đuôi của Fast Actor đúng vào những giai đoạn cần phản xạ nhạy nhất.
-2. **Chi phí cơ hội so với nhánh `Looks`-thuần (`B19`)**: Dữ liệu đối chứng nhiều lượt trên cộng đồng và $10$ trò chơi mở cho thấy nhánh `B19` (chỉ giữ `Looks`, loại bỏ `LabWorker`, dùng `MAXREQ = 2` và `MAMBA_CACHE = 16`) đạt trung bình $0.380$ trên $12$ lượt đọc LB và thắng $7/0/3$ trên bộ game mở so với tỷ lệ $3/0/7$ của nhánh `B20` có `Lab`.
+1. **GPU contention and reduced KV-cache headroom**: Doubling concurrency from `MAXREQ = 2` (`MAMBA_CACHE = 16`) to `MAXREQ = 4` (`MAMBA_CACHE = 32`) reserves additional Mamba state memory and splits prefill and decode bandwidth whenever a Lab round (up to $5$ turns, opening with $2$ images and an $800 + 1600$ token budget per turn) runs concurrently with Fast Actor and Coach on stalled real-time games. This contention inflates Fast Actor tail latency precisely during tight reaction windows.
+2. **Opportunity cost against the `Looks`-only branch (`B19`)**: Multi-run community benchmarks and a $10$-game open evaluation suite show that `B19` (retaining `Looks`, dropping `LabWorker`, and running `MAXREQ = 2` with `MAMBA_CACHE = 16`) averages $0.380$ across $12$ LB evaluations and wins $7/0/3$ on the open suite versus $3/0/7$ for `B20` with `Lab`.
 
-Chính giới hạn tranh chấp GPU và hiệu quả biên âm của luồng suy luận thứ ba dưới `MAXREQ = 4` là động lực trực tiếp dẫn đến thiết kế **v7.0 (`notebooks/v7-b19-plus/`)**: gỡ bỏ `LabWorker`, đưa SGLang trở về nền gọn nhẹ `MAXREQ = 2`, `MAMBA_CACHE = 16` với đầy đủ khoảng trống KV-cache, giữ lại `Looks` cùng các cơ chế bảo vệ đã kiểm chứng từ `v6.1`, và tập trung vào sáu bản sửa lỗi bám sát quỹ đạo trò chơi.
+These GPU contention costs and negative marginal returns from the third inference stream under `MAXREQ = 4` directly motivate **v7.0 (`notebooks/v7-b19-plus/`)**: removing `LabWorker`, restoring SGLang to the lean `MAXREQ = 2` and `MAMBA_CACHE = 16` configuration with full KV-cache headroom, keeping `Looks` and the validated `v6.1` guards, and focusing engineering effort on six trajectory-grounded bug fixes.
