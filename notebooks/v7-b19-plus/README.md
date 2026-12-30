@@ -208,10 +208,11 @@ The notebook embeds `_run_v7_unit_tests()` (executed automatically on commit whe
 - **Observed**:
   - **Local offline suite**: Executing `python3 notebooks/v7-b19-plus/test_v7_offline.py` returned exit code `0`, passing all 12 embedded notebook unit tests and all 7 end-to-end / red-green tests (`ALL 12 v7.0 OFFLINE UNIT TESTS PASSED!` and `ALL v7.0 END-TO-END & RED-GREEN TESTS PASSED!`).
   - **Kaggle commit (`NvidiaRtxPro6000`)**: `nguyendanglong0708/gga-v7-0-hybrid-b19-generalist-agent` completed a fast commit in **127 s** with **12/12 unit tests PASS** directly on Kaggle infrastructure.
-  - **Prior benchmark anchor**: `v6.1` (`v6-hybrid-looks-lab`, B20 + `LabWorker`, `MAXREQ=4`) achieved **`0.410` Public LB**.
+  - **Public LB score for `v7.0`**: **`0.355`** (`SubmissionStatus.COMPLETE`, `-0.055` relative to `v6.1` at `0.410`, `-0.034` relative to `v6` at `0.389`).
+  - **Prior benchmark anchor**: `v6.1` (`v6-hybrid-looks-lab`, B20 + hardened `LabWorker`, `MAXREQ=4`) achieved **`0.410` Public LB** (`v6` achieved `0.389`).
 - **Unknown**:
-  - **Public LB score for `v7.0`**: Pending evaluation. No hidden-test score yet confirms the delta between `v7.0` (B19+ without `LabWorker`) and `v6.1` (`0.410` Public LB).
-  - **Live SGLang startup latency under `RERUN=True`**: Because fast commit sets `FULL_COMMIT = False`, live SGLang initialization for `v7.0` executes only during hidden-test scoring, although `CFG` keeps the previously verified B19 serving parameters unchanged.
+  - **Per-game attribution**: Because Kaggle returns only the aggregate 16-game Public LB score and B19 exhibits empirical run-to-run variance ($\mu = 0.380$, $\sigma \approx 0.020$, range `0.345` to `0.412` over 12 reads), a single `0.355` read cannot cleanly separate (i) a `-1.25 sigma` variance draw, (ii) genuine loss from removing our adaptive/protected `LabWorker` (which fixed raw B20's `5 s` thrashing and Coach overwrites), or (iii) a regression from one of the six bundled trajectory patches.
+  - **Live SGLang startup latency under `RERUN=True`**: Because fast commit sets `FULL_COMMIT = False`, live SGLang initialization logs are not exposed from hidden-test scoring.
 
 ### 4.2. Expected Hypothesis and Trade-offs
 
