@@ -50,13 +50,16 @@ def _load_notebook_namespace(tmp: Path) -> dict:
         )
         def __init__(self, *args, **kwargs):
             pass
+        def generate(self, *args, **kwargs):
+            return "skip"
 
     class _MockManager:
         state = "mock"
         backend = _MockBackend()
         timing = _MockBackend.timing
+        _ready = False
         def ready(self):
-            return False
+            return self._ready
         def generate(self, *args, **kwargs):
             return "skip"
 
@@ -78,6 +81,8 @@ def _load_notebook_namespace(tmp: Path) -> dict:
         "SERVE_AT_S": 13.5 * 60,
         "FLASH_URL": "http://127.0.0.1:1/v1/chat/completions",
         "SERVED_MODEL_NAME": "qwen3.8-flash-next",
+        "CONVO_TRIM_AT": 44000,
+        "CONVO_KEEP_PAIRS": 3,
         "COACH_STATS": {
             "calls": 0, "fallbacks": 0, "think_chars": 0, "seconds": 0.0,
             "prompt_tokens": 0, "cached_tokens": 0, "trims": 0, "errors": 0, "think_in_content": 0,
@@ -286,6 +291,44 @@ def _run_extra_review_focus_tests(ns: dict) -> None:
     dropped_before = ns["OURS_STATS"]["turn_scene_dropped"]
     t_ag.step(obs_b, gga_tools(320, 180))
     assert t_ag.turn_ops is None and ns["OURS_STATS"]["turn_scene_dropped"] == dropped_before + 1, "OURS_TURN_SCENE_GUARD failed to drop stale turn_ops on BIG_CHANGE"
+
+    # v6.2 Red-Green checks: OURS_CTL_UNLABELLED, OURS_CTL_NP_CV2, OURS_MELEE_PULSE
+    ns["OURS_CTL_UNLABELLED"] = False
+    assert ns["ctl_reply_payload"]("MODE: live\n```python\ndef control(s):\n    return 'hold d'\n```")[0] is None
+    ns["OURS_CTL_UNLABELLED"] = True
+    assert ns["ctl_reply_payload"]("MODE: live\n```python\ndef control(s):\n    return 'hold d'\n```")[1] is True
+
+    ns["OURS_CTL_NP_CV2"] = False
+    fn_off, _ = ns["ctl_compile"]("def control(s):\n    return 'hold d' if np.mean(s.arr) >= 0 else 'hold a'\n")
+    assert fn_off is not None
+    _, err_off = ns["Controller"](fn_off, "", 1.0).call(np.zeros((32, 32, 3), dtype=np.int16), None, 1.0)
+    assert err_off and "NameError" in err_off, f"OURS_CTL_NP_CV2=False should not expose np: {err_off!r}"
+    ns["OURS_CTL_NP_CV2"] = True
+    fn_on, _ = ns["ctl_compile"]("def control(s):\n    return 'hold d' if np.mean(s.arr) >= 0 else 'hold a'\n")
+    out_on, err_on = ns["Controller"](fn_on, "", 1.0).call(np.zeros((32, 32, 3), dtype=np.int16), None, 1.0)
+    assert out_on == "hold d" and not err_on, f"OURS_CTL_NP_CV2=True failed: {(out_on, err_on)}"
+
+    if ns.get("_SAFE_CV2") is not None:
+        fn_cv, _ = ns["ctl_compile"]("def control(s):\n    cv2.imread('/etc/passwd')\n    return 'hold d'\n")
+        _, cv_err = ns["Controller"](fn_cv, "", 1.0).call(np.zeros((32, 32, 3), dtype=np.int16), None, 1.0)
+        assert cv_err and "not allowed" in cv_err, f"cv2.imread was NOT blocked: {cv_err!r}"
+
+    # End-to-end MeleePulse through QwenAgent.step()
+    ns["MANAGER"]._ready = True
+    try:
+        m = QwenAgent()
+        info_melee = {"description": "Brawl fighters in the ring", "controls": "AD move, quick attack J",
+                      "width": 320, "height": 180, "fps": 20, "grid_frames": 4}
+        m.step(Observation(image=buf_dark.getvalue(), elapsed_s=1.0, info=info_melee), gga_tools(320, 180))
+        assert m.melee_pulse is not None and m.melee_pulse.buttons == ("j",)
+        m.ctl = ns["Controller"](lambda s: "hold d+j", "def control(s):\n    return 'hold d+j'", 1.0)
+        fires_before = ns["OURS_STATS"]["melee_pulse_fires"]
+        act_m = m.step(Observation(image=buf_dark.getvalue(), elapsed_s=1.2, info=info_melee), gga_tools(320, 180))
+        assert act_m.tool == "sequence" and len(act_m.params["steps"]) == 3
+        assert act_m.params["steps"][0]["duration_ms"] == 100 and act_m.params["steps"][1]["keys"] == ["d"]
+        assert ns["OURS_STATS"]["melee_pulse_fires"] == fires_before + 1
+    finally:
+        ns["MANAGER"]._ready = False
 
     print("ALL EXTRA REVIEW-FOCUS & RED-GREEN TESTS PASSED!")
 

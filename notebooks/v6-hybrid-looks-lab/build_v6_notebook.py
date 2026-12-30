@@ -65,8 +65,93 @@ def _patch_config(src: str) -> str:
     return src
 
 
+def _patch_ctl_sandbox(src: str, *, is_worker: bool = False) -> str:
+    """[v6.2] Shared controller sandbox upgrade applied identically to Agent (cell 15) and lab_worker.py (cell 16)."""
+    # 1. Expose read-only s.arr / s.prev_arr on CtlState
+    src = _replace_once(
+        src,
+        "    def __init__(self, cur, prev, mem, t, n, last, tracker=None):\n"
+        "        self._cur, self._prev, self._cache = cur, prev, {}",
+        "    def __init__(self, cur, prev, mem, t, n, last, tracker=None):\n"
+        "        self._cur, self._prev, self._cache = cur, prev, {}\n"
+        "        _a = _np.asarray(cur, dtype=_np.uint8)\n"
+        "        _a.setflags(write=False)\n"
+        "        self.arr = _a\n"
+        "        if prev is not None:\n"
+        "            _p = _np.asarray(prev, dtype=_np.uint8)\n"
+        "            _p.setflags(write=False)\n"
+        "            self.prev_arr = _p\n"
+        "        else:\n"
+        "            self.prev_arr = None",
+        "sandbox.ctl_state_arr",
+    )
+
+    # 2. Allow stripping `import numpy as np` / `import cv2` cleanly in ctl_compile
+    src = _replace_once(
+        src,
+        "_IMPORT_OK = _re.compile(r'^\\s*(import\\s+(math|random)(\\s+as\\s+\\w+)?|from\\s+(math|random)\\s+import\\s+[\\w\\s,*]+)\\s*$')",
+        "_IMPORT_OK = _re.compile(r'^\\s*(import\\s+(math|random|numpy|cv2)(\\s+as\\s+\\w+)?|from\\s+(math|random|numpy|cv2)\\s+import\\s+[\\w\\s,*]+)\\s*$')\n\n\n"
+        "class _ReadOnlyProxy:\n"
+        "    \"\"\"[v6.2] Read-only module proxy for controller sandbox: blocks file/GUI/device I/O.\"\"\"\n"
+        "    __slots__ = ('_mod', '_block')\n"
+        "    def __init__(self, mod, block):\n"
+        "        object.__setattr__(self, '_mod', mod)\n"
+        "        object.__setattr__(self, '_block', frozenset(block))\n"
+        "    def __getattr__(self, name):\n"
+        "        if name.startswith('_') or name in object.__getattribute__(self, '_block'):\n"
+        "            raise AttributeError(f'{name} is not allowed in controller sandbox')\n"
+        "        return getattr(object.__getattribute__(self, '_mod'), name)\n"
+        "    def __setattr__(self, name, value):\n"
+        "        raise AttributeError('module proxy is read-only')\n\n"
+        "_SAFE_NP = _ReadOnlyProxy(_np, (\n"
+        "    'load', 'save', 'savez', 'savez_compressed', 'savetxt', 'loadtxt', 'genfromtxt',\n"
+        "    'fromfile', 'memmap', 'open_memmap', 'DataSource', 'testing', 'f2py', 'ctypeslib', 'distutils',\n"
+        "))\n"
+        "try:\n"
+        "    import cv2 as _ctl_cv2_mod\n"
+        "    _SAFE_CV2 = _ReadOnlyProxy(_ctl_cv2_mod, (\n"
+        "        'imread', 'imwrite', 'imreadmulti', 'imwritemulti', 'imencode', 'imdecode',\n"
+        "        'VideoCapture', 'VideoWriter', 'FileStorage', 'haveImageReader', 'haveImageWriter',\n"
+        "        'imshow', 'waitKey', 'waitKeyEx', 'namedWindow', 'destroyWindow', 'destroyAllWindows',\n"
+        "        'startWindowThread', 'setMouseCallback', 'createTrackbar', 'getTrackbarPos', 'setTrackbarPos',\n"
+        "        'pollKey', 'moveWindow', 'resizeWindow', 'setWindowProperty', 'setWindowTitle',\n"
+        "    ))\n"
+        "except Exception:\n"
+        "    _SAFE_CV2 = None",
+        "sandbox.import_ok_and_proxies",
+    )
+
+    # 3. Expose np and cv2 inside ctl_compile globals
+    cond = "True" if is_worker else "OURS_CTL_NP_CV2"
+    src = _replace_once(
+        src,
+        "    g.update({'__builtins__': _SAFE_BUILTINS, 'math': _math, 'random': _random, 'Point': _make_point, 'Blob': Blob})",
+        f"    g.update({{'__builtins__': _SAFE_BUILTINS, 'math': _math, 'random': _random, 'Point': _make_point, 'Blob': Blob}})\n"
+        f"    if {cond}:\n"
+        f"        g['np'] = _SAFE_NP\n"
+        f"        if _SAFE_CV2 is not None:\n"
+        f"            g['cv2'] = _SAFE_CV2",
+        "sandbox.ctl_compile_globals",
+    )
+
+    # 4. Add resume_t to Controller.__init__
+    src = _replace_once(
+        src,
+        "    def __init__(self, fn, src, el):\n"
+        "        self.fn, self.src = fn, src\n"
+        "        self.t0 = self.renewed = el",
+        "    def __init__(self, fn, src, el):\n"
+        "        self.fn, self.src = fn, src\n"
+        "        self.t0 = self.renewed = self.resume_t = el",
+        "sandbox.controller_resume_t",
+    )
+    return src
+
+
 def _patch_agent(src: str) -> str:
-    # 1. Add v6 feature flags & stats counters
+    src = _patch_ctl_sandbox(src, is_worker=False)
+
+    # 1. Add v6 / v6.1 / v6.2 feature flags & stats counters
     src = _replace_once(
         src,
         "OURS_STALL_FRAME = True\n"
@@ -77,14 +162,123 @@ def _patch_agent(src: str) -> str:
         "OURS_MENU_RECOVERY = True   # [v6] scoped menu-exit note wipe + frozen A-B-A-B loop + 3-fail menu alt (dennis6886)\n"
         "OURS_CTL_PENDING_PRESS = True  # [v6.1] let controller scheduled sequence presses fire (<=0.6s, flexonafft)\n"
         "OURS_TURN_SCENE_GUARD = True   # [v6.1] drop queued turn_ops on BIG_CHANGE so stale clicks never hit new screens\n"
+        "OURS_CTL_UNLABELLED = True     # [v6.2] recover single unambiguous unlabelled def control(s) (evgendvorkin)\n"
+        "OURS_CTL_RESUME_T = True       # [v6.2] anchor quiet-watchdog to actual resume_t (evgendvorkin)\n"
+        "OURS_MELEE_PULSE = True        # [v6.2] release held melee attack after 100ms while preserving movement (lightningv08)\n"
+        "OURS_CTL_NP_CV2 = True         # [v6.2] expose read-only np, cv2, s.arr, s.prev_arr in controller & Lab sandbox\n"
         "LAB_PROTECT_S = 12.0        # [v6] protect Lab-installed controller from stale/blind Coach overwrites\n"
         "OURS_STATS = {\n"
         "    'reflect': 0, 'ctl_resume': 0, 'ctl_scene_stop': 0, 'fields_rescued': 0,\n"
         "    'turn_race_blocked': 0, 'turn_scene_dropped': 0, 'ctl_swap_blocked': 0, 'ctl_pending_press': 0,\n"
         "    'lab_ctl_protected': 0, 'lab_looks_protected': 0,\n"
         "    'menu_alt_used': 0, 'menu_notes_wiped': 0,\n"
+        "    'ctl_unlabelled_rescued': 0, 'melee_pulse_fires': 0,\n"
         "}",
         "agent.flags",
+    )
+
+    # 1b. Add ctl_reply_payload right before ctl_source
+    src = _replace_once(
+        src,
+        "def ctl_source(text):",
+        "def ctl_reply_payload(out):\n"
+        "    \"\"\"[v6.2 from evgendvorkin] Preserve labelled CODE semantics; also recover one unambiguous Python controller.\"\"\"\n"
+        "    s = str(out or '')\n"
+        "    m = _re.search(r'(?im)^[ \\t*#]*CODE[ \\t*]*:', s)\n"
+        "    if m:\n"
+        "        return s[m.end():], False\n"
+        "    if not OURS_CTL_UNLABELLED:\n"
+        "        return None, False\n"
+        "    modes = _re.findall(r'(?im)^[ \\t*#]*MODE[ \\t*]*:[ \\t*]*\\**([^\\r\\n*]+)', s)\n"
+        "    live = len(modes) == 1 and _re.match(r'(?i)^(?:live|ctl|real[- ]?time)\\b', modes[0].strip()) is not None\n"
+        "    if modes and not live:\n"
+        "        return None, False\n"
+        "    fences = list(_re.finditer(r'(?ms)^[ \\t]*```(?:python|py)?[ \\t]*\\r?\\n(.*?)^[ \\t]*```[ \\t]*$', s))\n"
+        "    if '```' in s:\n"
+        "        if len(fences) != 1 or s.count('```') != 2:\n"
+        "            return None, False\n"
+        "        b = fences[0]\n"
+        "        outside = s[:b.start()] + s[b.end():]\n"
+        "        if (outside.strip() and not live) or _re.search(r'\\bdef\\s+control\\s*\\(', outside):\n"
+        "            return None, False\n"
+        "        body = b.group(1)\n"
+        "    else:\n"
+        "        body = s\n"
+        "        if live:\n"
+        "            start = _re.search(r'(?m)^def[ \\t]+control[ \\t]*\\(', s)\n"
+        "            if not start:\n"
+        "                return None, False\n"
+        "            body = s[start.start():]\n"
+        "    lines = body.splitlines()\n"
+        "    lead = min((len(l) - len(l.lstrip()) for l in lines if l.strip()), default=0)\n"
+        "    body = '\\n'.join(l[lead:] for l in lines).strip()\n"
+        "    if not body or len(body) > CTL_SRC_MAX * 2:\n"
+        "        return None, False\n"
+        "    try:\n"
+        "        tree = _ast.parse(body)\n"
+        "    except (SyntaxError, ValueError, RecursionError):\n"
+        "        return None, False\n"
+        "    top = [n for n in tree.body if isinstance(n, _ast.FunctionDef) and n.name == 'control']\n"
+        "    all_controls = [n for n in _ast.walk(tree) if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and n.name == 'control']\n"
+        "    if len(top) != 1 or len(all_controls) != 1:\n"
+        "        return None, False\n"
+        "    return '```python\\n' + body + '\\n```', True\n\n\n"
+        "def melee_buttons(info):\n"
+        "    \"\"\"[v6.2 from lightningv08] Detect edge-triggered melee attack keys (strictly excluding ammo/stamina/charge games).\"\"\"\n"
+        "    text = str((info or {}).get('description', '')).lower()\n"
+        "    controls = str((info or {}).get('controls', ''))\n"
+        "    if not _re.search(r'\\b(foes?|opponents?|fighters?|brawl\\w*|fight\\w*|melee|knockout|duel|smash|combos?|punch\\w*)\\b', text):\n"
+        "        return ()\n"
+        "    if (_re.search(r'\\b(ammo|stamina|recharg\\w*|charges?|energy|mana|mana cost|durability)\\b', text + ' ' + controls.lower())\n"
+        "            or _re.search(r'\\b(hold|keep|charge)\\b.{0,18}\\b(attack|smash|punch|strike)\\b', controls, _re.I)):\n"
+        "        return ()\n"
+        "    def named(words):\n"
+        "        m = _re.search(r'\\b(?:' + words + r')\\b\\s*(?:with|using|press|via|key|[:=\\-])?\\s*\\[?([A-Za-z])\\b', controls, _re.I)\n"
+        "        return m.group(1).lower() if m else None\n"
+        "    fast = named('(?:quick |fast |light |normal |basic )?(?:attack|strike|punch)')\n"
+        "    heavy = named('(?:heavy |strong |power )(?:attack|smash|strike|kick|punch)|smash')\n"
+        "    return tuple(dict.fromkeys(x for x in (fast, heavy) if x))\n\n\n"
+        "class MeleePulse:\n"
+        "    \"\"\"[v6.2 from lightningv08] Release held melee attack after 100ms while preserving directional movement.\"\"\"\n\n"
+        "    def __init__(self, buttons):\n"
+        "        self.buttons = tuple(buttons)\n"
+        "        self.hold = None\n"
+        "        self.last = -1e9\n"
+        "        self.fires = 0\n\n"
+        "    def apply(self, action, t, keep, allowed):\n"
+        "        if not self.buttons or not allowed:\n"
+        "            self.hold = None\n"
+        "            return action\n"
+        "        steps = action.params.get('steps', []) if action.tool == 'sequence' else []\n"
+        "        if (len(steps) >= 1 and steps[0].get('duration_ms', 0) >= 170\n"
+        "                and all(not p.get('keys') and not p.get('buttons') for p in steps[1:])):\n"
+        "            self.hold = (steps[0], t)\n"
+        "        elif action.tool != 'skip' or not keep:\n"
+        "            self.hold = None\n"
+        "        if not self.hold or t - self.hold[1] > 1.24 or t - self.last < 0.16:\n"
+        "            return action\n"
+        "        step, _ = self.hold\n"
+        "        keys = list(step.get('keys', []))\n"
+        "        buttons = list(step.get('buttons', []))\n"
+        "        attack = 'left' in buttons or any(k.lower() in self.buttons for k in keys)\n"
+        "        if not attack:\n"
+        "            return action\n"
+        "        if any(b != 'left' for b in buttons):\n"
+        "            return action\n"
+        "        allowed_keys = ('a', 'd', 'w', 's', 'arrowleft', 'arrowright', 'arrowup', 'arrowdown', 'space') + self.buttons\n"
+        "        if any(k.lower() not in allowed_keys for k in keys):\n"
+        "            return action\n"
+        "        base = [k for k in keys if k.lower() not in self.buttons]\n"
+        "        if len(base) > 3:\n"
+        "            return action\n"
+        "        down = dict(step, duration_ms=100)\n"
+        "        up = dict(down, keys=base, buttons=[], duration_ms=200)\n"
+        "        clear = dict(up, keys=[], duration_ms=0)\n"
+        "        self.last = t\n"
+        "        self.fires += 1\n"
+        "        return type(action)('sequence', {'steps': [down, up, clear]})\n\n\n"
+        "def ctl_source(text):",
+        "agent.v62_helpers",
     )
 
     # 2. Add menu_alternative helper right after coach_reads_menu
@@ -160,8 +354,25 @@ def _patch_agent(src: str) -> str:
         "        self.scene_pre_small = None         # [ours] game area just before the change that stopped the controller\n"
         "        self.ctl_owner = 'coach'            # [v6] 'coach' | 'lab' ownership of self.ctl\n"
         "        self.lab_installed_t = -1e9         # [v6] game time of last Lab controller install\n"
-        "        self.lab_looks_t = -1e9             # [v6] game time of last Lab Looks box update",
+        "        self.lab_looks_t = -1e9             # [v6] game time of last Lab Looks box update\n"
+        "        self._melee_checked = False         # [v6.2] per-game MeleePulse init flag\n"
+        "        self.melee_pulse = None             # [v6.2] MeleePulse or None",
         "agent.new_game.lab_ownership",
+    )
+
+    # 3b. Initialize MeleePulse once per game in _step
+    src = _replace_once(
+        src,
+        "        self.desc = desc\n"
+        "        self.last_elapsed = el",
+        "        self.desc = desc\n"
+        "        self.last_elapsed = el\n"
+        "        if not self._melee_checked and info:\n"
+        "            self._melee_checked = True\n"
+        "            if OURS_MELEE_PULSE:\n"
+        "                _mb = melee_buttons(info)\n"
+        "                self.melee_pulse = MeleePulse(_mb) if _mb else None",
+        "agent.step.init_melee",
     )
 
     # 4. Scoped stale-menu note wipe + stale queued turn_ops drop on BIG_CHANGE
@@ -183,13 +394,27 @@ def _patch_agent(src: str) -> str:
         "agent.step.menu_wipe",
     )
 
-    # 4b. Pass obs into _ctl_step for _pending_press sequence-press protection
+    # 4b. Stamp resume_t on OURS_CTL_RESUME flash recovery + pass obs into _ctl_step
     src = _replace_once(
         src,
+        "            self.ctl.on, self.ctl.still, self.ctl.renewed = True, 0, max(self.ctl.renewed, el - CTL_MAX_S + 10.0)\n"
+        "            self.ctl_cur = self.ctl_prev = None\n"
+        "            self.scene_pre_small = None\n"
+        "            self.ctl_events.append(f'auto-resume {el:.1f}s (the game area came back)')\n"
+        "            OURS_STATS['ctl_resume'] += 1\n"
+        "        # The coach's controller plays every grid point between model replies (variant C).\n"
         "        if self.ctl is not None and self.ctl.on:\n"
         "            res = self._ctl_step(frame, el, delta, refused, W, H, skey)\n"
         "            if res is not None:\n"
         "                return res",
+        "            self.ctl.on, self.ctl.still, self.ctl.renewed = True, 0, max(self.ctl.renewed, el - CTL_MAX_S + 10.0)\n"
+        "            if OURS_CTL_RESUME_T:\n"
+        "                self.ctl.resume_t = el\n"
+        "            self.ctl_cur = self.ctl_prev = None\n"
+        "            self.scene_pre_small = None\n"
+        "            self.ctl_events.append(f'auto-resume {el:.1f}s (the game area came back)')\n"
+        "            OURS_STATS['ctl_resume'] += 1\n"
+        "        # The coach's controller plays every grid point between model replies (variant C).\n"
         "        if self.ctl is not None and self.ctl.on:\n"
         "            res = self._ctl_step(frame, el, delta, refused, W, H, skey, obs)\n"
         "            if res is not None:\n"
@@ -368,10 +593,10 @@ def _patch_agent(src: str) -> str:
         "            now_el = self.last_elapsed if self.last_elapsed != float('inf') else el\n"
         "            lab_prot = (self.ctl is not None and self.ctl.on and self.ctl_owner == 'lab'\n"
         "                        and (el < self.lab_installed_t or now_el - self.lab_installed_t < LAB_PROTECT_S))\n"
-        "            _cm = re.search(r'(?im)^[ \\t*#]*CODE[ \\t*]*:', out)\n"
-        "            _is_keep = bool(_cm and 'def control' not in out[_cm.end():] and out[_cm.end():].strip().lower().startswith('keep'))\n"
+        "            _rest, _ = ctl_reply_payload(out)\n"
+        "            _is_keep = bool(_rest is not None and 'def control' not in _rest and _rest.strip().lower().startswith('keep'))\n"
         "            if lab_prot and not _is_keep:\n"
-        "                if _cm:\n"
+        "                if _rest is not None:\n"
         "                    OURS_STATS['lab_ctl_protected'] += 1\n"
         "            else:\n"
         "                self._ctl_advice(out, owner='lab' if (lab_prot and _is_keep) else 'coach')\n"
@@ -379,7 +604,7 @@ def _patch_agent(src: str) -> str:
         "agent.read_advice.guards",
     )
 
-    # 10b. Add _pending_press and wire it into _ctl_step (from flexonafft)
+    # 10b. Add _pending_press + _apply_melee_pulse + resume_t watchdog into _ctl_step
     src = _replace_once(
         src,
         "    # -- coach-written controllers (variant C) ---------------------------------------------------------\n"
@@ -397,7 +622,31 @@ def _patch_agent(src: str) -> str:
         "            if c.still >= CTL_STILL:\n"
         "                why = 'frozen screen'\n"
         "        if not why:\n"
-        "            text, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.ctl_track)",
+        "            text, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.ctl_track)\n"
+        "            self.mode = 'ctl'\n"
+        "            if fail:\n"
+        "                if c.errors < CTL_MAX_ERR:\n"
+        "                    self.last_action = '[ctl] error: ' + fail[:100]\n"
+        "                    return Action('skip'), 0.0\n"
+        "                why = 'error: ' + fail\n"
+        "            elif text.upper().startswith('DONE'):\n"
+        "                why = 'it returned DONE'\n"
+        "            elif not text and el - max(c.t0, c.last_t) > (15.0 if OURS_CTL_QUIET else 5.0):\n"
+        "                why = 'no command for five seconds'\n"
+        "            elif not text or (text == c.last and el - c.last_t < CTL_RESEND_S\n"
+        "                              and text.lower().startswith(('hold ', 'keys ', 'move '))\n"
+        "                              and len(parse_program(text)) == 1\n"
+        "                              and not parse_program(text)[0].get('ms')):\n"
+        "                self.last_action = '[ctl] (keep) ' + c.last\n"
+        "                return Action('skip'), 0.0\n"
+        "            else:\n"
+        "                ops = parse_program(text)\n"
+        "                if ops:\n"
+        "                    if text == c.last and self.run_entry and el + 0.20 < self.commit_until - 0.05:\n"
+        "                        self.last_action = '[ctl] (commit) ' + c.last\n"
+        "                        return Action('skip'), 0.0\n"
+        "                    c.last, c.last_t = text, el\n"
+        "                    return self._send(ops, W, H, el, skey), 0.0",
         "    # -- coach-written controllers (variant C) ---------------------------------------------------------\n"
         "    def _pending_press(self, obs, el):\n"
         "        \"\"\"[v6.1 from flexonafft] True if controller's running sequence has an unexecuted press within 0.6 s.\"\"\"\n"
@@ -424,6 +673,15 @@ def _patch_agent(src: str) -> str:
         "                return True\n"
         "            held = step\n"
         "        return False\n\n"
+        "    def _apply_melee_pulse(self, act, el, delta):\n"
+        "        if not OURS_MELEE_PULSE or self.melee_pulse is None:\n"
+        "            return act\n"
+        "        allowed = (self.mode == 'ctl' and self.ctl is not None and self.ctl.on\n"
+        "                   and delta <= BIG_CHANGE and 'pending press' not in self.last_action)\n"
+        "        amended = self.melee_pulse.apply(act, el, '(keep)' in self.last_action, allowed)\n"
+        "        if amended is not act:\n"
+        "            OURS_STATS['melee_pulse_fires'] += 1\n"
+        "        return amended\n\n"
         "    def _ctl_step(self, frame, el, delta, refused, W, H, skey, obs=None):\n"
         "        \"\"\"One controller call; (action, pad) while it plays, None once it has handed back to the actor.\"\"\"\n"
         "        c = self.ctl\n"
@@ -443,7 +701,31 @@ def _patch_agent(src: str) -> str:
         "                self.last_action = '[ctl] pending press: ' + c.last\n"
         "                OURS_STATS['ctl_pending_press'] += 1\n"
         "                return Action('skip'), 0.0\n"
-        "            text, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.ctl_track)",
+        "            text, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.ctl_track)\n"
+        "            self.mode = 'ctl'\n"
+        "            if fail:\n"
+        "                if c.errors < CTL_MAX_ERR:\n"
+        "                    self.last_action = '[ctl] error: ' + fail[:100]\n"
+        "                    return Action('skip'), 0.0\n"
+        "                why = 'error: ' + fail\n"
+        "            elif text.upper().startswith('DONE'):\n"
+        "                why = 'it returned DONE'\n"
+        "            elif not text and el - max(c.t0, c.last_t, c.resume_t if OURS_CTL_RESUME_T else c.t0) > (15.0 if OURS_CTL_QUIET else 5.0):\n"
+        "                why = 'no command for five seconds'\n"
+        "            elif not text or (text == c.last and el - c.last_t < CTL_RESEND_S\n"
+        "                              and text.lower().startswith(('hold ', 'keys ', 'move '))\n"
+        "                              and len(parse_program(text)) == 1\n"
+        "                              and not parse_program(text)[0].get('ms')):\n"
+        "                self.last_action = '[ctl] (keep) ' + c.last\n"
+        "                return self._apply_melee_pulse(Action('skip'), el, delta), 0.0\n"
+        "            else:\n"
+        "                ops = parse_program(text)\n"
+        "                if ops:\n"
+        "                    if text == c.last and self.run_entry and el + 0.20 < self.commit_until - 0.05:\n"
+        "                        self.last_action = '[ctl] (commit) ' + c.last\n"
+        "                        return Action('skip'), 0.0\n"
+        "                    c.last, c.last_t = text, el\n"
+        "                    return self._apply_melee_pulse(self._send(ops, W, H, el, skey), el, delta), 0.0",
         "agent.ctl_step.pending_press",
     )
 
@@ -489,11 +771,10 @@ def _patch_agent(src: str) -> str:
         "        self.ctl_cur = self.ctl_prev = None\n"
         "        self.ctl_events.append(f'start {el:.1f}s:\\n{code}')",
         "    def _ctl_advice(self, out, *, owner='coach'):\n"
-        "        \"\"\"The coach/lab CODE field: none / keep / a new controller (with live trial before replacing).\"\"\"\n"
-        "        m = re.search(r'(?im)^[ \\t*#]*CODE[ \\t*]*:', out)\n"
-        "        if not m:\n"
+        "        \"\"\"The coach/lab CODE field (or one unambiguous unlabelled controller), with live trial before replacing.\"\"\"\n"
+        "        rest, rescued = ctl_reply_payload(out)\n"
+        "        if rest is None:\n"
         "            return\n"
-        "        rest = out[m.end():]\n"
         "        head = rest.strip().lower()\n"
         "        el = self.last_elapsed\n"
         "        if 'def control' not in rest:\n"
@@ -501,6 +782,8 @@ def _patch_agent(src: str) -> str:
         "                if not self.ctl.on:\n"
         "                    self.ctl_events.append(f'resume {el:.1f}s')\n"
         "                    self.ctl.still = 0\n"
+        "                    if OURS_CTL_RESUME_T:\n"
+        "                        self.ctl.resume_t = el\n"
         "                self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0\n"
         "            elif head.startswith(('none', 'no', 'stop', 'n/a', '-')) and self.ctl is not None:\n"
         "                self._ctl_stop('the coach said none', el)\n"
@@ -529,10 +812,14 @@ def _patch_agent(src: str) -> str:
         "            self.ctl_note = f'your last controller was rejected: {err}'\n"
         "            self.ctl_events.append(f'reject {el:.1f}s: {err}\\n{code[:1500]}')\n"
         "            return\n"
+        "        if rescued:\n"
+        "            OURS_STATS['ctl_unlabelled_rescued'] += 1\n"
         "        if self.ctl is not None and self.ctl.src == code:\n"
         "            if not self.ctl.on:\n"
         "                self.ctl_events.append(f'resume {el:.1f}s (same code)')\n"
         "                self.ctl.still = 0\n"
+        "                if OURS_CTL_RESUME_T:\n"
+        "                    self.ctl.resume_t = el\n"
         "            self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0\n"
         "            self.ctl_owner = owner\n"
         "            return\n"
@@ -548,7 +835,7 @@ def _patch_agent(src: str) -> str:
 
 
 def _patch_lab(src: str) -> str:
-    # 1. Add adaptive cooldown constants
+    # 1. Add adaptive cooldown constants + mention read-only np/cv2/s.arr in SYSTEM_LAB
     src = _replace_once(
         src,
         "LAB_GAP_S = 5.0            # game seconds between two rounds",
@@ -557,6 +844,13 @@ def _patch_lab(src: str) -> str:
         "LAB_EMPTY_GAP_S = 20.0     # [v6] cooldown after an empty/stale/refused Lab round (prevents SCORE:? thrashing)\n"
         "LAB_EMPTY_GAP_LONG_S = 30.0  # [v6] stepped backoff after >=2 consecutive empty/refused rounds",
         "lab.constants",
+    )
+    src = _replace_once(
+        src,
+        "    \"of the last seconds of play and a Python tool.\\n\\n\" + COMMANDS + \"\\n\" + _lab_ctl_doc + _lab_obj_doc +",
+        "    \"of the last seconds of play and a Python tool.\\n\\n\" + COMMANDS + \"\\n\" + _lab_ctl_doc + _lab_obj_doc +\n"
+        "    \"\\nControllers may also use np, cv2 (read-only), and s.arr / s.prev_arr (H x W x 3 uint8 RGB views) when colour/Looks queries are not enough.\" +",
+        "lab.system_np_cv2",
     )
 
     # 1b. Thread-safe LabWorker with lock + non-blocking stop_if_idle
@@ -1197,7 +1491,66 @@ def _run_v6_unit_tests():
         assert game_of(obs_sample) == 'asteroid_capitalist', f'bad sample routing: {game_of(obs_sample)}'
         assert game_of(obs_hidden) is None, f'hidden game misrouted: {game_of(obs_hidden)}'
 
-    print('ALL 8 v6.1 OFFLINE UNIT TESTS PASSED!')
+    # 9. [v6.2] Unlabelled controller recovery + Lab ownership interaction (OURS_CTL_UNLABELLED)
+    a = QwenAgent()
+    a.last_elapsed = 12.0
+    a.ctl_vnow = ctl_view(f0)
+    a.ctl_samples.append((11.8, a.ctl_vnow))
+    a.ctl_samples.append((12.0, ctl_view(f1)))
+    rescued_before = OURS_STATS['ctl_unlabelled_rescued']
+    a._ctl_advice("SCREEN: Arena\nMODE: live\n```python\ndef control(s):\n    return 'hold d'\n```")
+    assert a.ctl is not None and a.ctl.on and OURS_STATS['ctl_unlabelled_rescued'] == rescued_before + 1
+    assert ctl_reply_payload("MODE: turns\n```python\ndef control(s):\n    return 'hold d'\n```")[0] is None
+    # Protected Lab controller MUST NOT be overwritten by a stale unlabelled Coach controller
+    a.ctl_owner = 'lab'
+    a.lab_installed_t = 30.0
+    a.last_elapsed = 32.0
+    prev_lab_ctl = a.ctl
+    prot_before2 = OURS_STATS['lab_ctl_protected']
+    a._read_advice("SCREEN: Arena\nMODE: live\n```python\ndef control(s):\n    return 'hold a'\n```", 25.0, allow_actions=True)
+    assert a.ctl is prev_lab_ctl and OURS_STATS['lab_ctl_protected'] == prot_before2 + 1
+
+    # 10. [v6.2] Controller resume_t watchdog + MeleePulse (OURS_CTL_RESUME_T / OURS_MELEE_PULSE)
+    a = QwenAgent()
+    a.ctl = Controller(lambda s: '', "def control(s):\n    return ''", 5.0)
+    a.ctl.last, a.ctl.last_t = 'hold d', 5.0
+    a.ctl.on, a.ctl.stopped, a.ctl.stop_t = False, 'scene change', 6.0
+    a.last_elapsed = 30.0
+    a._ctl_advice('CODE: keep')
+    assert a.ctl.on and a.ctl.resume_t == 30.0
+    assert a._ctl_step(f0, 32.0, 0.01, '', 320, 180, 'k0') is not None and a.ctl.on
+    a.last_elapsed = 40.0
+    a._ctl_advice('CODE: keep')
+    assert a.ctl.resume_t == 30.0
+
+    assert melee_buttons({'description': 'Fight melee foes in arena', 'controls': 'AD move, quick attack with J, heavy smash K'}) == ('j', 'k')
+    assert melee_buttons({'description': 'Fight foes using stamina', 'controls': 'attack with J'}) == ()
+    mp = MeleePulse(('j',))
+    act_m = mp.apply(Action('sequence', {'steps': [{'keys': ['d', 'j'], 'buttons': [], 'duration_ms': 400}, {'keys': [], 'buttons': [], 'duration_ms': 0}]}), 10.0, False, True)
+    assert act_m.tool == 'sequence' and len(act_m.params['steps']) == 3 and act_m.params['steps'][1]['keys'] == ['d']
+
+    # 11. [v6.2] Read-only np/cv2/s.arr in BOTH live ctl_compile AND lab_worker.py replay (OURS_CTL_NP_CV2)
+    np_src = "import numpy as np\ndef control(s):\n    m = float(np.mean(s.arr))\n    return 'hold d' if m >= 0 else 'hold a'\n"
+    fn_np, err_np = ctl_compile(np_src)
+    assert fn_np is not None and not err_np, f'np controller compile failed: {err_np}'
+    c_np = Controller(fn_np, np_src, 1.0)
+    t_np, e_np = c_np.call(ctl_view(f0), None, 1.0, tr)
+    assert t_np == 'hold d' and not e_np, f'np controller call failed: {(t_np, e_np)}'
+    # Verify I/O functions are blocked by _ReadOnlyProxy
+    bad_io_fn, _ = ctl_compile("def control(s):\n    np.save('/tmp/x.npy', s.arr)\n    return 'hold d'\n")
+    assert bad_io_fn is not None
+    _, io_err = Controller(bad_io_fn, '', 1.0).call(ctl_view(f0), None, 1.0, tr)
+    assert io_err and 'not allowed' in io_err, f'np.save was NOT blocked: {io_err!r}'
+    # Verify lab_worker.py replay also supports np + s.arr identically
+    w2 = LabWorker()
+    try:
+        assert w2.call('load', {'frames': frames, 'views': [], 'items': {}}, timeout=10.0) == 12
+        ok_np, msg_np, _ = w2.call('replay', np_src, timeout=10.0)
+        assert ok_np, f'lab_worker np/s.arr replay failed: {msg_np}'
+    finally:
+        w2.stop()
+
+    print('ALL 11 v6.2 OFFLINE UNIT TESTS PASSED!')
 
 
 if not RERUN:
@@ -1205,15 +1558,16 @@ if not RERUN:
 '''
 
 
-HEADER_MD = """# GGA v6.1: Hybrid B20+ Generalist Agent (`Solvers + B2 Fixes + Looks + Lab + Turn-Race + Pending-Press + Menu Recovery`)
+HEADER_MD = """# GGA v6.2: Hybrid B20+ Generalist Agent (`v6.1 + Unlabelled CTL + Resume-T + MeleePulse + Read-Only np/cv2/s.arr Sandbox`)
 
-Built from the verified Apache-2.0 upstream stack (`goodpjw2008` B20, `ozertuu` v21 / `huikang` sample solvers, `kindasomethin` Turn Mode v2, `kalidenaiarys` Turn-Race guard, `dennis6886` conservative menu/loop recovery, `flexonafft` safe controller swap & pending-press protection, `evgendvorkin` turn cadence, `dfranzen` + `nihilisticneuralnet` Qwen3.8-Flash-Next SGLang serving).
+Built from the verified Apache-2.0 upstream stack (`goodpjw2008` B20, `ozertuu` v21 / `huikang` sample solvers, `kindasomethin` Turn Mode v2, `kalidenaiarys` Turn-Race guard, `dennis6886` conservative menu/loop recovery, `flexonafft` safe controller swap & pending-press protection, `evgendvorkin` unlabelled controller recovery & `resume_t` watchdog fix, `lightningv08` melee pulse, `dfranzen` + `nihilisticneuralnet` Qwen3.8-Flash-Next SGLang serving).
 
-### Key `v6.1` Refinements (on top of `v6` = `0.389` Public LB)
-- **`OURS_CTL_PENDING_PRESS = True`**: Controller 5 Hz loop inspects `obs.program[1:]` and lets scheduled sequence key/button presses fire within `<= 0.6s` instead of cancelling its own combos/clicks on the next tick; ordinary holds stay 100% interruptible.
-- **`OURS_TURN_SCENE_GUARD = True`**: Drops stale queued `turn_ops` on `BIG_CHANGE` so turn-mode never clicks old coordinates onto a newly transitioned level/menu/game-over screen.
-- **`Lab._round` exception-only rollback**: Preserves final replay feedback across normal multi-round Lab conversations while rolling back cleanly on exception/cancellation.
-- **`TURN_SETTLE_MAX_S = 2.5`**: Faster turn-based cadence on softly animated boards (`-0.5s` wait per turn).
+### Key `v6.2` Refinements (directly on top of `v6.1` = `0.410` Public LB)
+- **Preserves `v6.1` winning backbone 100%**: Keeps hardened `LabWorker` (`MAXREQ=4`, `MAMBA_CACHE=32`, adaptive cooldown `15s/20s/30s`, `LAB_PROTECT_S=12s`, exception-only rollback), `Looks`, `OURS_CTL_PENDING_PRESS`, `OURS_TURN_SCENE_GUARD`, and `TURN_SETTLE_MAX_S=2.5`.
+- **`OURS_CTL_UNLABELLED = True`**: Recovers single unambiguous `def control(s):` when Coach omits `CODE:` in live mode while respecting `LAB_PROTECT_S` and `OURS_SAFE_CTL_SWAP`.
+- **`OURS_CTL_RESUME_T = True`**: Anchors quiet-watchdog to actual `resume_t` on resume transitions (`CODE: keep` and `OURS_CTL_RESUME` hit-flash recovery) without extending on active renewal.
+- **`OURS_MELEE_PULSE = True`**: Releases held melee attack key/LMB after 100 ms while preserving directional movement on edge-triggered fighter games (excluding ammo/stamina/charge games).
+- **`OURS_CTL_NP_CV2 = True`**: Exposes read-only `np`, `cv2`, `s.arr`, and `s.prev_arr` identically in both live `ctl_compile` and `lab_worker.py` replay sandbox (blocking file/GUI I/O), and informs `SYSTEM_LAB` without bloating Coach prompts.
 """
 
 
@@ -1233,6 +1587,8 @@ def build() -> None:
             cell = _set_src(cell, _patch_config(s))
         elif idx == 15:
             cell = _set_src(cell, _patch_agent(s))
+        elif idx == 16:
+            cell = _set_src(cell, _patch_ctl_sandbox(s, is_worker=True))
         elif idx == 17:
             cell = _set_src(cell, _patch_lab(s))
         elif idx == 35:

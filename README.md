@@ -13,6 +13,7 @@ Workspace for the Kaggle [Generalist Gaming Agent](https://www.kaggle.com/compet
 | v5 | [v5-pure-ozertuu](notebooks/v5-pure-ozertuu/README.md) | Pure Generalist Qwen3.8 (`ozertuu` stack) | 29s commit | `0.189` |
 | v6 | [v6-hybrid-looks-lab](notebooks/v6-hybrid-looks-lab/README.md) | Hybrid B20+ (`Looks` + `Lab`, `MAXREQ=4`) | 363s smoke OK | `0.389` |
 | v6.1 | [v6-hybrid-looks-lab](notebooks/v6-hybrid-looks-lab/README.md) | `v6` + pending-press + turn-scene guard | 29s commit, 8/8 tests | **`0.410`** |
+| v6.2 | [v6-hybrid-looks-lab](notebooks/v6-hybrid-looks-lab/README.md) | `v6.1` + unlabelled CTL + `resume_t` + MeleePulse + read-only `np`/`cv2`/`s.arr` | 23s commit, 11/11 tests | *ready to submit* |
 | v7.0 | [v7-b19-plus](notebooks/v7-b19-plus/README.md) | Hybrid B19+ (`Looks`, no `Lab`, `MAXREQ=2`, 6 fixes) | 127s commit, 12/12 tests | `0.355` |
 
 ## Workflow
